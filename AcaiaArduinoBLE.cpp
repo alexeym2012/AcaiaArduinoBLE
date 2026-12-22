@@ -11,6 +11,7 @@
 #include "Arduino.h"
 #include "AcaiaArduinoBLE.h"
 #include <ArduinoBLE.h>
+#include <new>
 
 byte IDENTIFY[20]                   = { 0xef, 0xdd, 0x0b, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x31, 0x32, 0x33, 0x34, 0x9a, 0x6d };
 byte HEARTBEAT[7]                   = { 0xef, 0xdd, 0x00, 0x02, 0x00, 0x02, 0x00 };
@@ -48,6 +49,14 @@ struct CharAccess {
     void* local;
     RemoteCharAccess* remote;
 };
+
+// BLECharacteristic has no assignment operator: "=" copies its pointer without taking a reference,
+// so ArduinoBLE frees the characteristic when the link drops and the next command uses freed
+// memory. Its copy constructor does take a reference.
+static void keep(BLECharacteristic& kept, const BLECharacteristic& found){
+    kept.~BLECharacteristic();
+    new (&kept) BLECharacteristic(found);
+}
 
 /* Generic commands from
    https://github.com/graphefruit/Beanconqueror/blob/master/src/classes/devices/felicita/constants.ts
@@ -158,23 +167,23 @@ bool AcaiaArduinoBLE::init(String mac, bool keepScanning){
             if(peripheral.characteristic(READ_CHAR_OLD_VERSION).canSubscribe()){
                 Serial.println("Old version Acaia Detected");
                 _type   = OLD;
-                _write  = peripheral.characteristic(WRITE_CHAR_OLD_VERSION);
-                _read   = peripheral.characteristic(READ_CHAR_OLD_VERSION);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_OLD_VERSION));
+                keep(_read,  peripheral.characteristic(READ_CHAR_OLD_VERSION));
             }else if(peripheral.characteristic(READ_CHAR_NEW_VERSION).canSubscribe()){
                 Serial.println("New version Acaia Detected");
                 _type   = NEW;
-                _write  = peripheral.characteristic(WRITE_CHAR_NEW_VERSION);
-                _read   = peripheral.characteristic(READ_CHAR_NEW_VERSION);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_NEW_VERSION));
+                keep(_read,  peripheral.characteristic(READ_CHAR_NEW_VERSION));
             } else if(peripheral.characteristic(READ_CHAR_GENERIC).canSubscribe()){
                 Serial.println("Generic Scale Detected");
                 _type   = GENERIC;
-	            _write  = peripheral.characteristic(WRITE_CHAR_GENERIC);
-	            _read   = peripheral.characteristic(READ_CHAR_GENERIC);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_GENERIC));
+                keep(_read,  peripheral.characteristic(READ_CHAR_GENERIC));
             } else if(peripheral.characteristic(READ_CHAR_FELICITA).canSubscribe()){
                 Serial.println("Felicita Arc Detected");
                 _type   = FELICITA;
-                _write  = peripheral.characteristic(WRITE_CHAR_FELICITA);
-                _read   = peripheral.characteristic(READ_CHAR_FELICITA);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_FELICITA));
+                keep(_read,  peripheral.characteristic(READ_CHAR_FELICITA));
             }
             else{
                 return fail("unable to determine scale type");
@@ -460,12 +469,14 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
         }
         _lastPacket = millis();
         _hasWeight = true;
+        _requestNext = false; // a later stall starts again with identify
     }else if(_connected && (_hasWeight || NEW == _type)
           && millis() - (_hasWeight ? _lastPacket : _connectedAt) > MAX_PACKET_PERIOD_MS){
         Serial.println(_hasWeight ? "timeout!" : "no weight since connect");
         _connected = false;
         BLE.disconnect();
-    }else if(_connected && NEW == _type && !isReady() && millis() - _lastHandshake >= HANDSHAKE_RETRY_MS){
+    }else if(_connected && NEW == _type && !isReady() && millis() - _lastHandshake >= HANDSHAKE_RETRY_MS
+          && (!_hasWeight || millis() - _lastPacket < STREAM_STALL_MS + 2 * HANDSHAKE_RETRY_MS)){
         repeatHandshake();
     }
     return newWeightPacket;
@@ -474,6 +485,8 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
 // The scale can miss either handshake message even though the write succeeds. It then stays
 // connected but sends no weights and may ignore every command. Other Acaia clients repeat these
 // messages; do so only while no weights arrive, one at a time to keep the caller responsive.
+// A stream that stops gets one identify and one request: the link may be dead, and ArduinoBLE
+// blocks once its few transmit buffers are full of unsent commands.
 void AcaiaArduinoBLE::repeatHandshake(){
     if(_requestNext){
         writeCommand(NOTIFICATION_REQUEST, sizeof(NOTIFICATION_REQUEST));

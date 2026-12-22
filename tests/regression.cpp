@@ -81,8 +81,8 @@ void reset() {
     scale._tareDone = false;
     scale._currentWeight = 0;
     scale._rxLen = 0;
-    scale._read = BLECharacteristic{};
-    scale._write = BLECharacteristic{};
+    keep(scale._read, BLECharacteristic{});
+    keep(scale._write, BLECharacteristic{});
     scale._instance = &scale;
     scale._read.setEventHandler(BLEUpdated, AcaiaArduinoBLE::onNotification);
     shot = Shot{};
@@ -840,6 +840,15 @@ void connectionTests() {
         loop();
         assert(!shot.brewing && mock::outputs[OUT] == LOW);
     }
+
+    // ArduinoBLE frees the scale's characteristics when the link drops. A command sent before the
+    // library notices must fail cleanly (AddressSanitizer reports any use of freed memory).
+    idle(false);
+    mock::scaleVisible = true;
+    assert(scale.init() && scale.isConnected());
+    mock::linked = false;
+    BLE.poll();
+    assert(!scale.heartbeat() && !scale.isConnected());
     std::puts("continuous scan, command settling, failed setup and link loss: PASS");
 }
 
@@ -849,12 +858,17 @@ void handshakeTests() {
     setPaddle(false, 4000);
     assert(scale.isConnected() && commands(0x0b) >= 3 && commands(0x0c) >= 3);
 
-    // Streaming weights end the repeats; a stall resumes them before the timeout gives up.
-    auto identifies = commands(0x0b);
+    // Streaming weights end the repeats. A stall gets one identify, then one request, however the
+    // earlier repeats ended: unsent commands on a dead link would fill ArduinoBLE's buffers.
+    auto identifies = commands(0x0b), requests = commands(0x0c);
+    scale._requestNext = true;
     runFor(millis() + 5000, 0);
-    assert(commands(0x0b) == identifies);
-    setPaddle(false, STREAM_STALL_MS + 2 * HANDSHAKE_RETRY_MS);
-    assert(scale.isConnected() && commands(0x0b) > identifies);
+    assert(commands(0x0b) == identifies && commands(0x0c) == requests);
+    setPaddle(false, STREAM_STALL_MS + HANDSHAKE_RETRY_MS / 2);
+    assert(commands(0x0b) == identifies + 1 && commands(0x0c) == requests);
+    setPaddle(false, MAX_PACKET_PERIOD_MS - STREAM_STALL_MS - HANDSHAKE_RETRY_MS);
+    assert(scale.isConnected());
+    assert(commands(0x0b) == identifies + 1 && commands(0x0c) == requests + 1);
     mock::scaleVisible = false;
     setPaddle(false, MAX_PACKET_PERIOD_MS);
     assert(!scale.isConnected());

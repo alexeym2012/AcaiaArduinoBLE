@@ -2,7 +2,7 @@
 #include "Arduino.h"
 #include <deque>
 #include <functional>
-#include <memory>
+#include <list>
 
 constexpr int BLEUpdated = 1, BLEWrite = 8, BLERead = 2;
 class BLEDevice;
@@ -32,7 +32,10 @@ class BLECharacteristic {
     struct Remote {
         void* vtable; String uuid; int refCount; uint16_t connectionHandle, startHandle; uint8_t properties;
     };
+    // Counted as in ArduinoBLE: copying and destroying count, but there is no operator=, so "="
+    // stores a pointer that is not counted.
     struct State {
+        int references = 1;
         std::vector<uint8_t> value;
         bool updated = false;
         Handler handler = nullptr;
@@ -42,8 +45,14 @@ class BLECharacteristic {
     void* vtable = nullptr;
     void* local = nullptr;
     Remote* remote;
-    std::shared_ptr<State> state = std::make_shared<State>();
+    State* state = new State;
 public:
+    BLECharacteristic(const BLECharacteristic& other) : remote(other.remote), state(other.state) {
+        ++state->references;
+    }
+    ~BLECharacteristic() {
+        if (--state->references == 0) delete state;
+    }
     explicit BLECharacteristic(bool subscribable = true) {
         remote = &state->remote;
         state->subscribable = subscribable;
@@ -68,6 +77,7 @@ public:
         return count;
     }
     int writeValue(const uint8_t* data, int length, bool = true) {
+        if (state->remote.connectionHandle == 0xffff || !mock::linked) return 0;
         mock::writes.push_back({millis(), {data, data + length}});
         mock::events.push_back({"write", millis(), 0, 0});
         return mock::writeSuccess;
@@ -100,7 +110,12 @@ public:
 
 class BLEDevice {
     bool found;
+    // The connected device's own references. ArduinoBLE drops them when it sees the link go down.
+    static inline std::list<BLECharacteristic> discovered;
 public:
+    static void pollLink() {
+        if (!mock::linked) discovered.clear();
+    }
     explicit BLEDevice(bool visible = false) : found(visible) {}
     explicit operator bool() const { return found; }
     String address() const { return ""; }
@@ -109,13 +124,17 @@ public:
     String deviceName() const { return ""; }
     int appearance() const { return 0; }
     bool connect() { return found; }
-    bool connected() const { return mock::linked; }
+    bool connected() const {
+        pollLink();
+        return mock::linked;
+    }
     bool discoverAttributes() { return found; }
     void disconnect() { mock::events.push_back({"disconnect", millis(), 0, 0}); }
     int serviceCount() const { return 0; }
     BLEService service(int) { return {}; }
     BLECharacteristic characteristic(const char* uuid) {
-        return BLECharacteristic(std::strcmp(uuid, "2a80") != 0); // no pre-2021 characteristic
+        discovered.emplace_back(std::strcmp(uuid, "2a80") != 0); // no pre-2021 characteristic
+        return discovered.back();
     }
 };
 
@@ -132,6 +151,7 @@ struct BLEMock {
     std::deque<Notification> pending;
     void poll() {
         mock::now += pollStep;
+        BLEDevice::pollLink();
         while (!pending.empty()) {
             auto next = pending.front();
             pending.pop_front();
