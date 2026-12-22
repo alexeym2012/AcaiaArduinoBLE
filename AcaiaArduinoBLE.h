@@ -25,6 +25,9 @@
 #define HEARTBEAT_PERIOD_MS     2750
 #define MAX_PACKET_PERIOD_MS    5000
 #define CMD_SPACING_MS          100     // Protective minimum gap between Acaia commands.
+#define HANDSHAKE_RETRY_MS      500     // Alternate identify / notification request this often until weights arrive
+#define STREAM_STALL_MS         1000    // A NEW scale silent for this long is no longer ready; repeat the handshake
+#define SCAN_RESTART_MS         10000   // Restart a continuous scan this often to clear its duplicate filter
 #define RX_BUFFER_SIZE          128     // Reassembly buffer for the Acaia (NEW) notification stream
 #define MAX_FRAME_LENGTH        40      // Larger "EF DD" frames are treated as corrupt
 
@@ -41,7 +44,7 @@ enum scale_type{
 class AcaiaArduinoBLE{
     public:
         AcaiaArduinoBLE(bool debug);
-        bool init(String = "");
+        bool init(String mac = "", bool keepScanning = false);
         bool tare();
         bool startTimer();
         bool stopTimer();
@@ -53,10 +56,14 @@ class AcaiaArduinoBLE{
         float getWeight();
         bool heartbeatRequired();
         bool isConnected();
+        bool isReady();
         bool newWeightAvailable();
+        bool confirmsTare();
+        bool tareDone();
     private:
         bool isScaleName(String);
         bool writeCommand(const byte* data, int length, bool withResponse = false);
+        void repeatHandshake();
 
         // Stream reassembly for NEW (Lunar 2021 / Pyxis) scales
         static void onNotification(BLEDevice device, BLECharacteristic characteristic);
@@ -73,6 +80,7 @@ class AcaiaArduinoBLE{
         void printData(const unsigned char data[], int length);
 
         float               _currentWeight;
+        BLEDevice           _peripheral;
         BLECharacteristic   _write;
         BLECharacteristic   _read;
         long                _lastHeartBeat;
@@ -84,6 +92,12 @@ class AcaiaArduinoBLE{
         unsigned long       _connectedAt;
         bool                _hasWeight;
         unsigned long       _lastWrite;
+        unsigned long       _lastHandshake;
+        bool                _requestNext;
+        bool                _scanning;
+        unsigned long       _scanStarted;
+        bool                _ackSeen;
+        bool                _tareDone;
         uint8_t             _rxBuf[RX_BUFFER_SIZE];
         int                 _rxLen;
 };

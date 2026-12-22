@@ -14,6 +14,8 @@
 
 struct Shot;
 void setColor(int[3]);
+void updatePaddle();
+void expectTare(int);
 void scaleConnected_task();
 void setBrewingState(bool);
 void calculateEndTime(Shot*);
@@ -57,6 +59,9 @@ void reset() {
     mock::events.clear();
     mock::writes.clear();
     mock::writeSuccess = true;
+    mock::scaleVisible = false;
+    mock::linked = true;
+    mock::subscribeSuccess = true;
     Serial.output.clear();
     BLE = BLEMock{};
     std::fill(std::begin(mock::inputs), std::end(mock::inputs), HIGH);
@@ -69,6 +74,11 @@ void reset() {
     scale._connectedAt = millis();
     scale._hasWeight = false;
     scale._lastWrite = 0;
+    scale._lastHandshake = millis();
+    scale._requestNext = false;
+    scale._scanning = false;
+    scale._ackSeen = false;
+    scale._tareDone = false;
     scale._currentWeight = 0;
     scale._rxLen = 0;
     scale._read = BLECharacteristic{};
@@ -86,7 +96,8 @@ void reset() {
     newButtonState = 1;
     std::fill(std::begin(buttonArr), std::end(buttonArr), 1);
     lastButtonRead_ms = millis();
-    lastConnectAttempt = 0;
+    paddleOn_ms = millis();
+    tareRetries = 0;
     lastWeight_ms = 0;
     hasWeight = false;
     warnedStaleWeight = false;
@@ -337,7 +348,7 @@ void readinessTests() {
         setBrewingState(true);
         BLE.pollStep = 0;
         mock::now = 13100;
-        scale._lastHeartBeat = millis();
+        scale._lastHeartBeat = scale._lastHandshake = millis(); // the clock is frozen: nothing else may be due
         hasWeight = true;
         lastWeight_ms = millis() - age;
         scaleConnected_task();
@@ -392,24 +403,20 @@ void stopTests() {
         assert(!shot.brewing && mock::outputs[OUT] == LOW);
     }
     if (!MOMENTARY && !TIMER_ONLY) {
-        for (bool throttled : {false, true}) {
-            reset();
-            shot.start_timestamp_s = 5;
-            buttonLatched = true;
-            mock::outputs[OUT] = HIGH;
-            scale._connected = false;
-            lastConnectAttempt = throttled ? millis() : 0;
-            BLE.onScan = [] {
-                assert(mock::outputs[OUT] == LOW);
-                mock::now += 5000;
-            };
-            auto decision = millis();
-            loop();
-            assert(!shot.brewing && !hasWeight);
-            assert(mock::events.front().kind == "gpio");
-            assert(mock::events.front().time == decision);
-            if (throttled) assert(mock::events.size() == 1);
-        }
+        reset();
+        shot.start_timestamp_s = 5;
+        buttonLatched = true;
+        mock::outputs[OUT] = HIGH;
+        scale._connected = false;
+        BLE.onScan = [] {
+            assert(mock::outputs[OUT] == LOW);
+            mock::now += 5000;
+        };
+        auto decision = millis();
+        loop();
+        assert(!shot.brewing && !hasWeight);
+        assert(mock::events.front().kind == "gpio");
+        assert(mock::events.front().time == decision);
         reset();
         shot.start_timestamp_s = 5;
         buttonLatched = true;
@@ -422,7 +429,7 @@ void stopTests() {
         assert(mock::events[0].kind == "disconnect" && mock::events[1].kind == "gpio");
         assert(mock::events[0].time == mock::events[1].time);
     }
-    std::puts("output ordering, disconnect/reconnect throttling and elapsed maximum: PASS");
+    std::puts("output ordering, disconnect handling and elapsed maximum: PASS");
 }
 
 void healthyShotTest() {
@@ -773,6 +780,185 @@ void heldPaddleCompletionTests() {
     std::puts("held-paddle completion, genuine release and re-arming across legacy scales: PASS");
 }
 
+size_t eventCount(const std::string& kind) {
+    return std::count_if(mock::events.begin(), mock::events.end(),
+                         [&](const mock::Event& e) { return e.kind == kind; });
+}
+
+size_t commands(uint8_t type) {
+    return std::count_if(mock::writes.begin(), mock::writes.end(),
+                         [&](const mock::Write& w) { return w.bytes.size() > 2 && w.bytes[2] == type; });
+}
+
+void setPaddle(bool on, unsigned long duration) {
+    mock::inputs[in] = on ? LOW : HIGH;
+    auto until = millis() + duration;
+    while (millis() < until) {
+        ++mock::now;
+        loop();
+    }
+}
+
+// Paddle off, nothing brewing and the given connection state.
+void idle(bool connected) {
+    reset();
+    releasePaddle();
+    buttonPressed = false;
+    shot.brewing = false;
+    scale._connected = connected;
+}
+
+void connectionTests() {
+    // One scan stays active across passes, so a scale is picked up as soon as it appears.
+    idle(false);
+    setPaddle(false, SCAN_RESTART_MS - 100);
+    assert(eventCount("scan") == 1);
+    mock::scaleVisible = true;
+    loop();
+    assert(scale.isConnected() && commands(0x0b) == 1 && commands(0x0c) == 1);
+    auto subscribed = std::find_if(mock::events.begin(), mock::events.end(),
+                                   [](const mock::Event& e) { return e.kind == "subscribe"; });
+    assert(mock::writes[0].time - subscribed->time >= CMD_SPACING_MS);
+    assert(mock::writes[1].time - mock::writes[0].time >= CMD_SPACING_MS);
+
+    // A failure after connecting must drop the link, or the scale never advertises again.
+    for (bool subscribeSuccess : {false, true}) {
+        idle(false);
+        mock::scaleVisible = true;
+        mock::subscribeSuccess = subscribeSuccess;
+        mock::writeSuccess = false;
+        assert(!scale.init() && !scale.isConnected());
+        assert(eventCount("disconnect") == 1);
+    }
+
+    if (!MOMENTARY && !TIMER_ONLY) {
+        // A dead link releases the machine at once instead of after the weight timeout.
+        reset();
+        runFor(pressToStart() + 4000, 0);
+        assert(buttonLatched && mock::outputs[OUT] == HIGH);
+        mock::linked = false;
+        loop();
+        assert(!shot.brewing && mock::outputs[OUT] == LOW);
+    }
+    std::puts("continuous scan, command settling, failed setup and link loss: PASS");
+}
+
+void handshakeTests() {
+    // Connected but silent: identify and the notification request repeat, alternating.
+    idle(true);
+    setPaddle(false, 4000);
+    assert(scale.isConnected() && commands(0x0b) >= 3 && commands(0x0c) >= 3);
+
+    // Streaming weights end the repeats; a stall resumes them before the timeout gives up.
+    auto identifies = commands(0x0b);
+    runFor(millis() + 5000, 0);
+    assert(commands(0x0b) == identifies);
+    setPaddle(false, STREAM_STALL_MS + 2 * HANDSHAKE_RETRY_MS);
+    assert(scale.isConnected() && commands(0x0b) > identifies);
+    mock::scaleVisible = false;
+    setPaddle(false, MAX_PACKET_PERIOD_MS);
+    assert(!scale.isConnected());
+    std::puts("handshake repeated only while no weights arrive: PASS");
+}
+
+void startWhenReadyTests() {
+    if (MOMENTARY) return;
+    // A silent scale ignores commands, so the shot waits for the first weight.
+    idle(true);
+    setPaddle(true, 1000);
+    assert(!shot.brewing && tares() == 0 && logCount("shot started") == 0);
+    runFor(millis() + 200, 2500);
+    assert(shot.brewing && tares() == 1);
+
+    // By now coffee may be in the cup: no late start or tare until a new press.
+    idle(true);
+    setPaddle(true, LATE_START_LIMIT_MS + 500);
+    runFor(millis() + 5000, 100);
+    assert(!shot.brewing && tares() == 0);
+    mock::inputs[in] = HIGH;
+    runFor(millis() + 5000, 0);
+    mock::inputs[in] = LOW;
+    runFor(millis() + 200, 0);
+    assert(shot.brewing && tares() == 1);
+
+    if (!TIMER_ONLY) {
+        // Flipping the paddle off and on while disconnected counts as a new press.
+        reset();
+        runFor(pressToStart() + 1000, 0);
+        scale._connected = false;
+        loop();
+        assert(logCount("ShotEnded by disconnect") == 1);
+        setPaddle(false, 1500);
+        setPaddle(true, 500);
+        assert(logCount("shot started") == 1);
+        scale._connected = true;
+        scale._connectedAt = scale._lastHandshake = millis();
+        runFor(millis() + 200, 0);
+        assert(shot.brewing && logCount("shot started") == 2);
+    }
+    std::puts("shots start only when the scale is ready, and not late: PASS");
+}
+
+void tareRetryTests() {
+    if (MOMENTARY || TIMER_ONLY) return;
+    const uint8_t timerStarted = 0x01, tareDone = 0x80;
+    auto ack = [](uint8_t code) { return frame(0x0B, {0x00, code, 0x05, 0, 0, 0, 0, 1, 0}); };
+
+    // Acknowledged tares are not repeated.
+    reset();
+    auto start = pressToStart();
+    feed(ack(tareDone));
+    runFor(start + 2900, 0);
+    assert(tares() == 1);
+    runFor(start + 3150, 0);
+    assert(buttonLatched && tares() == 2);
+    feed(ack(tareDone));
+    runFor(start + 12000, 0);
+    assert(tares() == 2);
+
+    // One acknowledged as slowly as a real Lunar does is not repeated either.
+    reset();
+    start = pressToStart();
+    feed(ack(timerStarted));
+    runFor(start + 850, 0);
+    feed(ack(tareDone));
+    runFor(start + 2900, 0);
+    assert(tares() == 1);
+
+    // Ignored ones are, but only shortly after the start and the takeover.
+    const size_t started = 1 + START_TARE_RETRIES, all = started + 1 + TAKEOVER_TARE_RETRIES;
+    reset();
+    start = pressToStart();
+    feed(ack(timerStarted));
+    runFor(start + 1500, 0);
+    assert(tares() == started);
+    runFor(start + 2900, 0);
+    assert(tares() == started);
+    runFor(start + 5000, 0);
+    assert(buttonLatched && tares() == all);
+    runFor(start + 12000, 0);
+    assert(tares() == all);
+
+    // With the cup still untared at takeover, the last resend still has time to be confirmed.
+    reset();
+    start = pressToStart();
+    feed(ack(timerStarted));
+    runFor(start + 5000, 2729);
+    assert(shot.brewing && tareSuspect && tares() == all);
+    runFor(start + 7000, 0);
+    assert(shot.brewing && !tareSuspect && logCount("tare fault") == 0);
+
+    // A scale that never acknowledges anything is left alone, even if it does so mid-shot.
+    reset();
+    start = pressToStart();
+    runFor(start + 8000, 0);
+    assert(buttonLatched && tares() == 2);
+    feed(ack(timerStarted));
+    runFor(start + 12000, 0);
+    assert(tares() == 2);
+    std::puts("unacknowledged tares resent within a bounded window: PASS");
+}
+
 int main() {
     std::setbuf(stdout, nullptr);
     parserTests();
@@ -787,4 +973,8 @@ int main() {
     flatWeightPredictionTest();
     stopTimerResendTests();
     heldPaddleCompletionTests();
+    connectionTests();
+    handshakeTests();
+    startWhenReadyTests();
+    tareRetryTests();
 }

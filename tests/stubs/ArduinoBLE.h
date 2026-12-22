@@ -14,6 +14,9 @@ namespace mock {
 struct Write { unsigned long time; std::vector<uint8_t> bytes; };
 inline std::vector<Write> writes;
 inline bool writeSuccess = true;
+inline bool scaleVisible = false;    // an advertising Lunar is in range
+inline bool linked = true;           // the BLE link of a connected scale is up
+inline bool subscribeSuccess = true;
 }
 
 class BLEDescriptor {
@@ -25,15 +28,31 @@ public:
 };
 
 class BLECharacteristic {
+    // The library reaches into ArduinoBLE's private layout to set a write property.
+    struct Remote {
+        void* vtable; String uuid; int refCount; uint16_t connectionHandle, startHandle; uint8_t properties;
+    };
     struct State {
         std::vector<uint8_t> value;
         bool updated = false;
         Handler handler = nullptr;
+        bool subscribable = true;
+        Remote remote{};
     };
+    void* vtable = nullptr;
+    void* local = nullptr;
+    Remote* remote;
     std::shared_ptr<State> state = std::make_shared<State>();
 public:
-    bool canSubscribe() const { return true; }
-    bool subscribe() { return true; }
+    explicit BLECharacteristic(bool subscribable = true) {
+        remote = &state->remote;
+        state->subscribable = subscribable;
+    }
+    bool canSubscribe() const { return state->subscribable; }
+    bool subscribe() {
+        mock::events.push_back({"subscribe", millis(), 0, 0});
+        return mock::subscribeSuccess;
+    }
     bool canRead() const { return true; }
     bool read() { return true; }
     bool valueUpdated() {
@@ -75,24 +94,29 @@ public:
     BLEService(const char* = "") {}
     const char* uuid() const { return ""; }
     int characteristicCount() const { return 0; }
-    BLECharacteristic characteristic(int) { return {}; }
+    BLECharacteristic characteristic(int) { return BLECharacteristic{}; }
     void addCharacteristic(BLEByteCharacteristic&) {}
 };
 
 class BLEDevice {
+    bool found;
 public:
-    explicit operator bool() const { return false; }
+    explicit BLEDevice(bool visible = false) : found(visible) {}
+    explicit operator bool() const { return found; }
     String address() const { return ""; }
-    String localName() const { return ""; }
+    String localName() const { return found ? "LUNAR-000000" : ""; }
     String advertisedServiceUuid() const { return ""; }
     String deviceName() const { return ""; }
     int appearance() const { return 0; }
-    bool connect() { return false; }
-    bool discoverAttributes() { return false; }
-    void disconnect() {}
+    bool connect() { return found; }
+    bool connected() const { return mock::linked; }
+    bool discoverAttributes() { return found; }
+    void disconnect() { mock::events.push_back({"disconnect", millis(), 0, 0}); }
     int serviceCount() const { return 0; }
     BLEService service(int) { return {}; }
-    BLECharacteristic characteristic(const char*) { return {}; }
+    BLECharacteristic characteristic(const char* uuid) {
+        return BLECharacteristic(std::strcmp(uuid, "2a80") != 0); // no pre-2021 characteristic
+    }
 };
 
 inline void BLECharacteristic::notify(const std::vector<uint8_t>& bytes) {
@@ -121,7 +145,7 @@ struct BLEMock {
     }
     bool scanForAddress(String) { scan(); return false; }
     void stopScan() {}
-    BLEDevice available() { ++mock::now; return {}; }
+    BLEDevice available() { ++mock::now; return BLEDevice(mock::scaleVisible); }
     void disconnect() { mock::events.push_back({"disconnect", millis(), 0, 0}); }
     void setLocalName(const char*) {}
     void setAdvertisedService(BLEService&) {}

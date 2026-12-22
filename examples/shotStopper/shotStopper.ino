@@ -33,6 +33,10 @@
                                     // latches.
 #define BUTTON_READ_PERIOD_MS 5
 #define WEIGHT_FRESH_MS       1000  // Maximum weight age when taking over a latching paddle
+#define LATE_START_LIMIT_MS   3000  // Longest a paddle may be on before a scale that was not ready can start the shot
+#define TARE_ACK_TIMEOUT_MS   800   // Resend a tare not acknowledged after this long; a Lunar can take 0.5 s to act on one
+#define START_TARE_RETRIES    1     //  ...once at the shot start, where a later beep could pass for the takeover beep
+#define TAKEOVER_TARE_RETRIES 2     //  ...twice at takeover
 #define TARE_CONFIRM_BAND_G   0.5   // A tare is confirmed by readings this close to 0 g
 #define TARE_CONFIRM_SAMPLES  2     //  ...on this many fresh readings
 #define TARE_CONFIRM_GAP_MS   100   //  ...at least this far apart
@@ -99,7 +103,6 @@ int OFF[3] = {0,0,0};
 int currentColor[3] = {0,0,0};
 
 AcaiaArduinoBLE scale(DEBUG);
-static unsigned long lastConnectAttempt = 0;
 unsigned long lastWeight_ms = 0;
 bool hasWeight = false;
 bool warnedStaleWeight = false;
@@ -110,6 +113,8 @@ unsigned long tareRetry_ms = 0;
 unsigned long lastTareConfirm_ms = 0;
 int tareConfirmSamples = 0;
 bool shotLearnable = false;
+int tareRetries = 0;
+unsigned long tareSent_ms = 0;
 bool stopTimerResendPending = false;
 unsigned long stopTimerSent_ms = 0;
 float currentWeight = 0;
@@ -124,6 +129,7 @@ bool buttonPressed = false; //physical status of button
 bool buttonLatched = false; //electrical status of button
 bool waitingForPaddleRelease = false;
 unsigned long lastButtonRead_ms = 0;
+unsigned long paddleOn_ms = 0;
 int newButtonState = 0;
 
 struct Shot {
@@ -206,17 +212,22 @@ void loop() {
       setBrewingState(false);
     }
 
-    // Release the machine before any potentially blocking reconnect attempt.
-    if(millis() - lastConnectAttempt >= 1000){
-      lastConnectAttempt = millis();
-      setColor(RED);
-      scale.init(); 
-      currentWeight = 0;
-      if(scale.isConnected()){
-        setColor(YELLOW);
-      }
+    // Keep following the paddle, so releasing it while disconnected re-arms the next shot.
+    updatePaddle();
+
+    // The machine is already released: connecting can block for a few seconds.
+    setColor(RED);
+    currentWeight = 0;
+    if(scale.init("", true)){
+      setColor(YELLOW);
     }
   }
+}
+
+// The Lunar only beeps when it performs a tare, so watch for its acknowledgement.
+void expectTare(int retries){
+  tareRetries = retries;
+  tareSent_ms = millis();
 }
 
 void setBrewingState(bool brewing){
@@ -239,6 +250,7 @@ void setBrewingState(bool brewing){
       scale.startTimer();
       if(AUTOTARE){
         scale.tare();
+        expectTare(START_TARE_RETRIES);
       }
     }
     Serial.println("Weight Timer End");
@@ -358,6 +370,48 @@ void setColor(int rgb[3]){
   currentColor[2] = rgb[2];
 }
 
+void updatePaddle(){
+  // Read button every period
+  if(millis() > (lastButtonRead_ms + BUTTON_READ_PERIOD_MS) ){
+    lastButtonRead_ms = millis();
+
+    //push back for new entry
+    for(int i = BUTTON_STATE_ARRAY_LENGTH - 2;i>=0;i--){
+      buttonArr[i+1] = buttonArr[i];
+    }
+    buttonArr[0] = !digitalRead(in); //Active Low
+
+    //only return 1 if contains 1
+    // Also assume the button is off for a few milliseconds
+    // after the shot is done, there can be residual noise
+    // from the reed switch
+    bool wasOn = newButtonState;
+    newButtonState = 0;
+    for(int i=0; i<BUTTON_STATE_ARRAY_LENGTH; i++){
+      if(buttonArr[i]){
+        newButtonState = 1;          
+      }
+      //Serial.print(buttonArr[i]);
+    }
+    //Serial.println();
+
+    // Only real debounced input can re-arm; the reed ignore window is synthetic.
+    if(!newButtonState){
+      waitingForPaddleRelease = false;
+    }
+
+    //The reed switch measurements require a small amount of delay for accuracy.
+    //  if the shot just stopped, assume that the reed switch should read "open" for the first 0.5s
+    if(REEDSWITCH && !shot.brewing && seconds_f() < (shot.start_timestamp_s + shot.end_s + 1)){
+      //Serial.println("force reedSwitch Off");
+      newButtonState = 0;
+    }
+    if(newButtonState && !wasOn){
+      paddleOn_ms = millis();
+    }
+  }
+}
+
 void scaleConnected_task(){
   // Check for setpoint updates
   BLE.poll();
@@ -430,47 +484,35 @@ void scaleConnected_task(){
     return; // loop() releases the machine before reconnecting
   }
 
+  if(!shot.brewing && !scale.isReady()){
+    setColor(YELLOW); // connected, but a shot cannot start yet
+  }
+
+  // Resend a tare the scale did not act on: it neither beeped nor zeroed the cup.
+  if(tareRetries > 0){
+    if(!shot.brewing || scale.tareDone()){
+      tareRetries = 0;
+    }else if(millis() - tareSent_ms >= TARE_ACK_TIMEOUT_MS){
+      // Count down even if nothing is sent: a tare any later could erase coffee.
+      tareRetries--;
+      tareSent_ms = millis();
+      if(scale.confirmsTare()){
+        Serial.println("tare not acknowledged, resending");
+        scale.tare();
+        tareRetry_ms = millis(); // a suspect tare gets its full confirmation time again
+        shot.datapoints = 0;
+        shot.expected_end_s = MAX_SHOT_DURATION_S;
+      }
+    }
+  }
+
   if(stopTimerResendPending && !shot.brewing
   && millis() - stopTimerSent_ms >= STOP_TIMER_RESEND_MS){
     stopTimerResendPending = false;
     scale.stopTimer();
   }
 
-  // Read button every period
-  if(millis() > (lastButtonRead_ms + BUTTON_READ_PERIOD_MS) ){
-    lastButtonRead_ms = millis();
-
-    //push back for new entry
-    for(int i = BUTTON_STATE_ARRAY_LENGTH - 2;i>=0;i--){
-      buttonArr[i+1] = buttonArr[i];
-    }
-    buttonArr[0] = !digitalRead(in); //Active Low
-
-    //only return 1 if contains 1
-    // Also assume the button is off for a few milliseconds
-    // after the shot is done, there can be residual noise
-    // from the reed switch
-    newButtonState = 0;
-    for(int i=0; i<BUTTON_STATE_ARRAY_LENGTH; i++){
-      if(buttonArr[i]){
-        newButtonState = 1;          
-      }
-      //Serial.print(buttonArr[i]);
-    }
-    //Serial.println();
-
-    // Only real debounced input can re-arm; the reed ignore window is synthetic.
-    if(!newButtonState){
-      waitingForPaddleRelease = false;
-    }
-
-    //The reed switch measurements require a small amount of delay for accuracy.
-    //  if the shot just stopped, assume that the reed switch should read "open" for the first 0.5s
-    if(REEDSWITCH && !shot.brewing && seconds_f() < (shot.start_timestamp_s + shot.end_s + 1)){
-      //Serial.println("force reedSwitch Off");
-      newButtonState = 0;
-    }
-  }
+  updatePaddle();
 
   bool weightFresh = hasWeight && millis() - lastWeight_ms <= WEIGHT_FRESH_MS;
   if(!TIMER_ONLY && !MOMENTARY && shot.brewing && !buttonLatched
@@ -481,9 +523,18 @@ void scaleConnected_task(){
   }
 
   // SHOT INITIATION EVENTS --------------------------------
+
+  // The scale was not ready when the paddle went on. A late start is fine while the cup is still
+  // empty; after that its tares would erase coffee, so leave this shot to the paddle.
+  if(!MOMENTARY && newButtonState && buttonPressed == false && !waitingForPaddleRelease
+  && millis() - paddleOn_ms > LATE_START_LIMIT_MS){
+    Serial.println("scale was not ready in time, paddle stays in control until released");
+    waitingForPaddleRelease = true;
+  }
   
   //button just pressed (and released)
-  if(newButtonState && buttonPressed == false && !waitingForPaddleRelease){
+  if(newButtonState && buttonPressed == false && !waitingForPaddleRelease
+  && (MOMENTARY || scale.isReady())){
     Serial.println("ButtonPressed");
     buttonPressed = true;
     if(!MOMENTARY || REEDSWITCH){
@@ -512,6 +563,7 @@ void scaleConnected_task(){
       bool suspect = scale.beepTares() && currentWeight >= (goalWeight - weightOffset);
       scale.beep();
       if(scale.beepTares()){
+        expectTare(TAKEOVER_TARE_RETRIES);
         // The beep is an Acaia tare: earlier points and predictions use the old reference.
         shot.datapoints = 0;
         shot.expected_end_s = MAX_SHOT_DURATION_S;
