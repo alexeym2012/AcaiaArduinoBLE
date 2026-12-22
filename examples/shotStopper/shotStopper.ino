@@ -372,7 +372,7 @@ void setColor(int rgb[3]){
 
 void updatePaddle(){
   // Read button every period
-  if(millis() > (lastButtonRead_ms + BUTTON_READ_PERIOD_MS) ){
+  if(millis() - lastButtonRead_ms > BUTTON_READ_PERIOD_MS){
     lastButtonRead_ms = millis();
 
     //push back for new entry

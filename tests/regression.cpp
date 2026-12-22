@@ -277,6 +277,15 @@ void watchdogTests() {
     mock::now = MAX_PACKET_PERIOD_MS;
     assert(!scale.newWeightAvailable() && !scale.isConnected());
 
+    // The paddle is still read once the clock has wrapped.
+    reset();
+    releasePaddle();
+    lastButtonRead_ms = ULONG_MAX - BUTTON_READ_PERIOD_MS;
+    mock::now = 10;
+    mock::inputs[in] = LOW;
+    updatePaddle();
+    assert(newButtonState);
+
     for (scale_type type : {OLD, GENERIC, FELICITA}) {
         reset();
         scale._type = type;
