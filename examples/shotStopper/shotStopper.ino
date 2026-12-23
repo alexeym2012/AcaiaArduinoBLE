@@ -43,6 +43,8 @@
 #define TARE_CONFIRM_TIMEOUT_MS 1500 // Stop the shot if the takeover tare is not confirmed in time
 #define STOP_TIMER_RESEND_MS  1000  // Resend the idempotent timer stop once; scales occasionally ignore it
 #define DRIP_DELAY_S          3     // Time after the shot ended to measure the final weight
+#define FINAL_WEIGHT_WINDOW_S 2     //  ...and how much longer to look for it before giving up
+#define MAX_WEIGHT_STEP_G     5     // A bigger step between two readings may be a knock; wait for the next one
 
 #define EEPROM_SIZE 2  // This is 1-Byte
 #define WEIGHT_ADDR 0  // Use the first byte of EEPROM to store the goal weight
@@ -162,7 +164,7 @@ void setup() {
   Serial.print("Goal Weight retrieved: ");
   Serial.println(goalWeight);
   Serial.print("offset retrieved: ");
-  Serial.println(goalWeight);
+  Serial.println(weightOffset);
 
   //If eeprom isn't initialized and has an 
   // unreasonable weight/offset, default to 36g/1.5g
@@ -233,7 +235,9 @@ void expectTare(int retries){
 void setBrewingState(bool brewing){
   if(brewing){
     Serial.println("shot started");
-    shot.start_timestamp_s = seconds_f();
+    // Count from the paddle, not from a scale that became ready later, so that the takeover tare
+    // never comes later into the flow than usual.
+    shot.start_timestamp_s = MOMENTARY || REEDSWITCH ? seconds_f() : paddleOn_ms/1000.0;
     shot.end_s = 0; // a previous shot's end time must not be analysed during this one
     shot.shotTimer = 0;
     shot.datapoints = 0;
@@ -357,6 +361,17 @@ float seconds_f(){
   return millis()/1000.0;
 }
 
+// The trend line lags when the flow changes suddenly, so also stop on the weight itself.
+bool goalReached(){
+  if(shot.datapoints < 2){
+    return false;
+  }
+  float threshold = goalWeight - weightOffset;
+  float last = shot.weight[shot.datapoints-1];
+  float previous = shot.weight[shot.datapoints-2];
+  return last >= threshold && last - previous <= MAX_WEIGHT_STEP_G;
+}
+
 float shotElapsed_s(){
   return seconds_f() - shot.start_timestamp_s;
 }
@@ -373,6 +388,7 @@ void setColor(int rgb[3]){
 void updatePaddle(){
   // Read button every period
   if(millis() - lastButtonRead_ms > BUTTON_READ_PERIOD_MS){
+    unsigned long previousRead_ms = lastButtonRead_ms;
     lastButtonRead_ms = millis();
 
     //push back for new entry
@@ -407,7 +423,7 @@ void updatePaddle(){
       newButtonState = 0;
     }
     if(newButtonState && !wasOn){
-      paddleOn_ms = millis();
+      paddleOn_ms = previousRead_ms; // connecting blocks: the paddle may have moved any time since
     }
   }
 }
@@ -625,7 +641,7 @@ void scaleConnected_task(){
   //End shot
   if(!TIMER_ONLY 
   && shot.brewing 
-  && shot.shotTimer >= shot.expected_end_s
+  && (shot.shotTimer >= shot.expected_end_s || goalReached())
   && shot.shotTimer >  MIN_SHOT_DURATION_S
   ){
     Serial.println("weight achieved");
@@ -635,6 +651,12 @@ void scaleConnected_task(){
   }
 
   // SHOT ANALYSIS  --------------------------------
+
+  // Too late to be this shot's final weight: the cup was lifted or something else is on the scale
+  if(shotLearnable && !shot.brewing
+  && seconds_f() > shot.start_timestamp_s + shot.end_s + DRIP_DELAY_S + FINAL_WEIGHT_WINDOW_S){
+    shotLearnable = false;
+  }
 
   //Detect error of shot
   if(!TIMER_ONLY
@@ -659,10 +681,10 @@ void scaleConnected_task(){
     }
     else{
       Serial.print("g. Next time I'll create an offset of ");
-      weightOffset += currentWeight - goalWeight;
+      weightOffset = constrain(weightOffset + currentWeight - goalWeight, 0, MAX_OFFSET); // stored as an unsigned byte
       Serial.print(weightOffset);
 
-      EEPROM.write(OFFSET_ADDR, weightOffset*10); //1 byte, 0-255
+      EEPROM.write(OFFSET_ADDR, lround(weightOffset*10)); //1 byte, 0-255
       EEPROM.commit();
     }
     Serial.println();

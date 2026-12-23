@@ -53,3 +53,7 @@ struct SerialMock {
     explicit operator bool() const { return true; }
 };
 inline SerialMock Serial;
+
+#ifndef constrain
+#define constrain(v, low, high) ((v) < (low) ? (low) : ((v) > (high) ? (high) : (v)))
+#endif

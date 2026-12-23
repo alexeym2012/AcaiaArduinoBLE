@@ -53,6 +53,8 @@ Bytes weight(uint16_t tenths, size_t extra = 0) {
     return frame(5, payload);
 }
 
+scale_type acaiaType = NEW; // OLD and NEW Acaia scales must behave the same: run everything for both
+
 void reset() {
     mock::now = 10000;
     mock::serialDelay = 0;
@@ -67,7 +69,9 @@ void reset() {
     std::fill(std::begin(mock::inputs), std::end(mock::inputs), HIGH);
     std::fill(std::begin(mock::outputs), std::end(mock::outputs), LOW);
     mock::inputs[in] = LOW;
-    scale._type = NEW;
+    scale._type = acaiaType;
+    scale._signFlipped = false;
+    scale._poweredOff = false;
     scale._connected = true;
     scale._lastHeartBeat = millis();
     scale._lastPacket = 0;
@@ -98,6 +102,9 @@ void reset() {
     lastButtonRead_ms = millis();
     paddleOn_ms = millis();
     tareRetries = 0;
+    tareSuspect = false;
+    shotLearnable = false;
+    stopTimerResendPending = false;
     lastWeight_ms = 0;
     hasWeight = false;
     warnedStaleWeight = false;
@@ -176,7 +183,7 @@ void parserTests() {
     assert(scale.newWeightAvailable() && closeWeight(30));
     // Unknown sub-event sizes and truncated weights are ignored, not guessed.
     reset();
-    feed(bundled(0x08, {0x00}));
+    feed(bundled(0x09, {0x00}));
     assert(!scale.newWeightAvailable() && closeWeight(0));
     reset();
     feed(bundled(0x0B, {0x00, 0x80}, true));
@@ -286,14 +293,13 @@ void watchdogTests() {
     updatePaddle();
     assert(newButtonState);
 
-    for (scale_type type : {OLD, GENERIC, FELICITA}) {
+    for (scale_type type : {GENERIC, FELICITA}) {
         reset();
         scale._type = type;
         scale._read.setEventHandler(BLEUpdated, nullptr);
         mock::now += MAX_PACKET_PERIOD_MS * 2;
         assert(!scale.newWeightAvailable() && scale.isConnected());
         Bytes bytes;
-        if (type == OLD) bytes = {0, 0, 123, 0, 0, 0, 1, 0, 0, 0};
         if (type == GENERIC) {
             bytes.resize(20);
             bytes[8] = 4;
@@ -405,7 +411,7 @@ void stopTests() {
     }
     if (!TIMER_ONLY) {
         reset();
-        scale._type = OLD; // No first-weight watchdog; exercise the independent maximum.
+        scale._type = GENERIC; // No first-weight watchdog; exercise the independent maximum.
         setBrewingState(true);
         mock::now = 61000;
         scaleConnected_task();
@@ -712,7 +718,6 @@ void heldPaddleCompletionTests() {
     std::fill(felicita.begin() + 3, felicita.begin() + 9, '0');
     struct Profile { scale_type type; Bytes zeroWeight; Bytes tareCommand; };
     const Profile profiles[] = {
-        {OLD, {0, 0, 0, 0, 0, 0, 1, 0, 0, 0}, unhex("efdd04000000")},
         {GENERIC, Bytes(20, 0), unhex("030a01000008")},
         {FELICITA, felicita, {0x54}},
     };
@@ -783,7 +788,7 @@ void heldPaddleCompletionTests() {
             runUntil(millis() + 3300, true);
             assert(buttonLatched && mock::outputs[OUT] == HIGH);
             assert(logCount("beep write successful") == 1);
-            assert(tareCount() == (profile.type == OLD ? 3 : 2));
+            assert(tareCount() == 2);
         }
     }
     std::puts("held-paddle completion, genuine release and re-arming across legacy scales: PASS");
@@ -982,8 +987,137 @@ void tareRetryTests() {
     std::puts("unacknowledged tares resent within a bounded window: PASS");
 }
 
-int main() {
-    std::setbuf(stdout, nullptr);
+// Messages recorded from a Lunar AL012, firmware 1.0.20.
+void al012Tests() {
+    // The header and the body arrive as separate notifications.
+    reset();
+    feed(unhex("efdd0c"));
+    assert(!scale.newWeightAvailable());
+    feed(unhex("0c0551020000010307000a016f0b"));
+    assert(scale.newWeightAvailable() && closeWeight(-59.3f) && scale._rxLen == 0);
+
+    // About once a minute the weight comes with the battery level.
+    reset();
+    feed(unhex("efdd0c"));
+    feed(unhex("0e052a00000001010662070002004868"));
+    assert(scale.newWeightAvailable() && closeWeight(4.2f) && scale._rxLen == 0);
+
+    // Key presses, alone or with a weight.
+    reset();
+    feed(unhex("efdd0c03080a0d08"));
+    assert(!scale.newWeightAvailable() && scale._rxLen == 0);
+    feed(unhex("efdd0c0e080905ef0300000103070000020e15"));
+    assert(scale.newWeightAvailable() && closeWeight(-100.7f) && scale._rxLen == 0);
+
+    // Switching off is announced before the link drops, for each reason seen.
+    for (auto packets : {std::vector<const char*>{"efdd0c", "0e080805390100000101070000025711efdd200e", "0e00"},
+                         std::vector<const char*>{"efdd0c", "0308080b08efdd20030300"},
+                         std::vector<const char*>{"efdd20", "0c0c00"}}) {
+        reset();
+        for (auto packet : packets) {
+            assert(scale.isConnected());
+            feed(unhex(packet));
+            scale.newWeightAvailable();
+        }
+        assert(!scale.isConnected() && scale._rxLen == 0);
+        mock::scaleVisible = true;
+        assert(!scale.init("", true)); // it may still advertise for a moment
+        assert(logCount("Connecting") == 0);
+        mock::now += POWER_OFF_HOLD_MS;
+        scale.init("", true);
+        assert(logCount("Connecting") == 1);
+    }
+    reset();
+    feed(unhex("efdd200e0f00")); // damaged notice
+    feed(weight(123));
+    assert(scale.newWeightAvailable() && scale.isConnected() && closeWeight(12.3f));
+
+    // A steady negative reading loses its sign every other second.
+    reset();
+    auto read = [](const char* body) {
+        mock::now += 240;
+        feed(unhex("efdd0c"));
+        feed(unhex(body));
+        assert(scale.newWeightAvailable());
+        return scale.getWeight();
+    };
+    for (int n = 0; n < 20; ++n) {
+        const char* body = n / 4 % 2 ? "0c0551020000010007000a016f08" : "0c0551020000010207000a016f0a";
+        assert(read(body) < -59);
+    }
+    // ...but a positive reading that stays is real.
+    float last = 0;
+    for (int n = 0; n < 20; ++n) last = read("0c0551020000010007000a016f08");
+    assert(last > 59);
+    std::puts("Lunar AL012 messages, power-off notice and sign flicker: PASS");
+}
+
+void suddenFlowTests() {
+    if (MOMENTARY || TIMER_ONLY) return;
+    auto prepare = [](std::vector<uint16_t> tenths) {
+        reset();
+        buttonLatched = true;
+        mock::outputs[OUT] = HIGH;
+        shot.start_timestamp_s = 1;
+        for (auto w : tenths) {
+            mock::now += 240;
+            feed(weight(w));
+            scaleConnected_task();
+        }
+    };
+    // The flow restarts after a pause: the trend line has not caught up, the weight has.
+    prepare({247, 247, 247, 247, 247, 247, 247, 247, 247, 247, 290, 315});
+    assert(shot.brewing);
+    mock::now += 240;
+    feed(weight(345));
+    scaleConnected_task();
+    assert(!shot.brewing && mock::outputs[OUT] == LOW && logCount("ShotEnded by weight") == 1);
+    // One jump is not trusted at once, two readings in a row are.
+    prepare({100, 100, 700});
+    assert(shot.brewing);
+    mock::now += 240;
+    feed(weight(700));
+    scaleConnected_task();
+    assert(!shot.brewing && logCount("ShotEnded by weight") == 1);
+    prepare({100, 100, 700, 100, 100});
+    assert(shot.brewing);
+    std::puts("goal weight reached before the trend line notices: PASS");
+}
+
+void finalWeightWindowTests() {
+    if (MOMENTARY || TIMER_ONLY) return;
+    for (bool inTime : {true, false}) {
+        reset();
+        shot.end = WEIGHT;
+        shot.brewing = false;
+        shot.start_timestamp_s = 1;
+        setBrewingState(false);
+        releasePaddle();
+        auto end = millis();
+        mock::now = end + (inTime ? 3200 : 5200);
+        feed(weight(365));
+        scaleConnected_task();
+        assert((weightOffset > 1.9f) == inTime);
+        assert(logCount("I detected a final weight") == (inTime ? 1 : 0));
+    }
+    reset(); // An offset below zero would be stored as a huge one.
+    shot.end = WEIGHT;
+    shot.brewing = false;
+    shot.start_timestamp_s = 1;
+    goalWeight = 36;
+    weightOffset = 0.5;
+    setBrewingState(false);
+    releasePaddle();
+    mock::now += 3200;
+    feed(weight(355));
+    scaleConnected_task();
+    feed(weight(355));
+    scaleConnected_task();
+    assert(weightOffset >= 0 && weightOffset < 0.1f);
+    std::puts("final weight only looked for right after the shot: PASS");
+}
+
+void runAll() {
     parserTests();
     watchdogTests();
     readinessTests();
@@ -1000,4 +1134,16 @@ int main() {
     handshakeTests();
     startWhenReadyTests();
     tareRetryTests();
+    al012Tests();
+    suddenFlowTests();
+    finalWeightWindowTests();
+}
+
+int main() {
+    std::setbuf(stdout, nullptr);
+    for (scale_type type : {NEW, OLD}) {
+        acaiaType = type;
+        std::printf("-- %s protocol\n", type == OLD ? "OLD" : "NEW");
+        runAll();
+    }
 }

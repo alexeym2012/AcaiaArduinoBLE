@@ -80,6 +80,11 @@ AcaiaArduinoBLE::AcaiaArduinoBLE(bool debug){
     _scanStarted = 0;
     _ackSeen = false;
     _tareDone = false;
+    _type = OLD;
+    _signFlip = 0;
+    _signFlipped = false;
+    _poweredOff = false;
+    _powerOffAt = 0;
     _rxLen = 0;
 }
 
@@ -91,6 +96,13 @@ bool AcaiaArduinoBLE::init(String mac, bool keepScanning){
     unsigned long start = millis();
     _lastPacket = 0;
     _hasWeight = false;
+
+    if(_poweredOff){
+        if(start - _powerOffAt < POWER_OFF_HOLD_MS){
+            return false;
+        }
+        _poweredOff = false;
+    }
 
     if(!_scanning || start - _scanStarted >= SCAN_RESTART_MS){
         Serial.print("AcaiaArduinoBLE Library v");
@@ -194,10 +206,12 @@ bool AcaiaArduinoBLE::init(String mac, bool keepScanning){
                 ca->remote->properties |= 0x04;
             }
 
-            // NEW-style scales stream messages that can be split across (or packed into)
+            // Acaia scales stream messages that can be split across (or packed into)
             // notifications, so capture every notification instead of only the latest one.
             _rxLen = 0;
-            if(_type == NEW){
+            _signFlipped = false;
+            _currentWeight = 0;
+            if(isAcaia()){
                 _instance = this;
                 _read.setEventHandler(BLEUpdated, onNotification);
             }
@@ -350,13 +364,14 @@ bool AcaiaArduinoBLE::beep(){
 
 bool AcaiaArduinoBLE::beepTares(){
     // beep() sends the Acaia tare command, which only tares Acaia scales.
-    return _type == OLD || _type == NEW;
+    return isAcaia();
 }
 
-// A successful write only means the scale's Bluetooth module took the bytes. The Lunar 2021 also
-// acknowledges a tare once it has performed it, which is the evidence that it actually beeped.
+// A successful write only means the scale's Bluetooth module took the bytes. Some Lunar 2021 also
+// acknowledge a tare once they have performed it, which is the evidence that they actually beeped.
+// The Lunar AL012 (firmware 1.0.20) has not been seen to do so.
 bool AcaiaArduinoBLE::confirmsTare(){
-    return _type == NEW && _ackSeen;
+    return isAcaia() && _ackSeen;
 }
 
 bool AcaiaArduinoBLE::tareDone(){
@@ -387,10 +402,10 @@ bool AcaiaArduinoBLE::isConnected(){
     return _connected;
 }
 
-// Whether the scale can be expected to act on commands. A NEW scale accepts writes but ignores
+// Whether the scale can be expected to act on commands. An Acaia scale accepts writes but ignores
 // tare and timer commands until its handshake completes, which streaming weights confirm.
 bool AcaiaArduinoBLE::isReady(){
-    return _connected && (_type != NEW || (_hasWeight && millis() - _lastPacket <= STREAM_STALL_MS));
+    return _connected && (!isAcaia() || (_hasWeight && millis() - _lastPacket <= STREAM_STALL_MS));
 }
 
 bool AcaiaArduinoBLE::newWeightAvailable(){
@@ -402,17 +417,23 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
         return false;
     }
 
-    if(NEW == _type){
+    if(isAcaia()){
         BLE.poll(); // deliver any pending notifications to onNotification()
         newWeightPacket = parseRxBuffer();
+        if(_poweredOff){
+            // Announced about 1.5 s before the link is seen to drop.
+            Serial.println("scale is switching off");
+            _powerOffAt = millis();
+            _connected = false;
+            _peripheral.disconnect();
+            return false;
+        }
     }else if(_read.valueUpdated()){
         byte input[] = {0,0,0,0,0,0,0,0,0,0,0,0,0};
         int l = _read.valueLength();
 
         // Get packet
-        if(10 >= l ||                       //10 byte packets for pre-2021 lunar
-          (13 >= l && OLD != _type) ||      //13 byte packets
-          (14 == l && OLD == _type) ||      //14 byte packets for lunar 2021 AL008
+        if(13 >= l ||
           (20 == l && GENERIC == _type) ||  //20 byte packets for generic scales
           (18 == l && FELICITA == _type)    //18 byte packets for Felicita Arc
         ){
@@ -427,17 +448,7 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
             }
         }
 
-        // Parse old style data packet
-        if( OLD == _type && (l == 10 || l == 14)){
-            //Grab weight bytes (2 and 3),
-            // apply scaling based on the unit byte (6)
-            // get sign byte (7)
-            _currentWeight = (((input[3] & 0xff) << 8) + (input[2] & 0xff)) 
-                            / pow(10, input[6]) 
-                            * ((input[7] & 0x02) ? -1 : 1);
-            newWeightPacket = true;
-
-        }else if( GENERIC == _type && l == 20){
+        if( GENERIC == _type && l == 20){
             //Grab weight bytes (3-8),
             // get sign byte (2)
             _currentWeight = (( input[7] << 16) | (input[8] << 8) | input[9]);
@@ -470,12 +481,12 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
         _lastPacket = millis();
         _hasWeight = true;
         _requestNext = false; // a later stall starts again with identify
-    }else if(_connected && (_hasWeight || NEW == _type)
+    }else if(_connected && (_hasWeight || isAcaia())
           && millis() - (_hasWeight ? _lastPacket : _connectedAt) > MAX_PACKET_PERIOD_MS){
         Serial.println(_hasWeight ? "timeout!" : "no weight since connect");
         _connected = false;
         BLE.disconnect();
-    }else if(_connected && NEW == _type && !isReady() && millis() - _lastHandshake >= HANDSHAKE_RETRY_MS
+    }else if(_connected && isAcaia() && !isReady() && millis() - _lastHandshake >= HANDSHAKE_RETRY_MS
           && (!_hasWeight || millis() - _lastPacket < STREAM_STALL_MS + 2 * HANDSHAKE_RETRY_MS)){
         repeatHandshake();
     }
@@ -501,7 +512,7 @@ void AcaiaArduinoBLE::repeatHandshake(){
 // Space Acaia commands as a precaution against back-to-back command loss.
 // This timing has not been established as the cause of intermittent missing beeps.
 bool AcaiaArduinoBLE::writeCommand(const byte* data, int length, bool withResponse){
-    if(_type == OLD || _type == NEW){
+    if(isAcaia()){
         while(millis() - _lastWrite < CMD_SPACING_MS){
             BLE.poll(); // keep receiving notifications while waiting
         }
@@ -542,7 +553,9 @@ void AcaiaArduinoBLE::appendRx(const uint8_t* data, int length){
     _rxLen += length;
 }
 
-// The Lunar 2021 uses a Microchip BM70 "transparent UART" BLE module, which
+// The Lunar AL008 / AL012 (OLD) sends the header "EF DD <cmd>" and the rest of the message as two
+// notifications, and packs others together; in sequence they form the same stream as below.
+// The Lunar 2021 (NEW) uses a Microchip BM70 "transparent UART" BLE module, which
 // forwards the scale's serial stream in arbitrarily sized notifications: one
 // message may be split over several notifications, or several messages may
 // share one. Reassemble the stream and extract every complete frame:
@@ -559,6 +572,19 @@ bool AcaiaArduinoBLE::parseRxBuffer(){
         }
         if(_rxLen - i < 4){
             break; // need header, cmd and len to know the frame size
+        }
+        // Power-off notice: EF DD 20 <reason> <ck1> <ck2>, the only message without a length byte
+        if(_rxBuf[i + 2] == 0x20){
+            if(_rxLen - i < 6){
+                break;
+            }
+            if(_rxBuf[i + 4] == _rxBuf[i + 3] && _rxBuf[i + 5] == 0){
+                _poweredOff = true;
+                i += 6;
+            }else{
+                i += 2;
+            }
+            continue;
         }
         int len = _rxBuf[i + 3];
         int frameLength = len + 5;
@@ -601,14 +627,16 @@ bool AcaiaArduinoBLE::parseRxBuffer(){
 }
 
 // An event message can bundle sub-events, e.g. a weight (0x05) after one or more
-// command acknowledgements (0x0B) or before a timer event (0x07). Walk the known
+// command acknowledgements (0x0B) or a key press (0x08), or before a battery level (0x06) or
+// timer event (0x07). Walk the known
 // sizes (type byte included) and stop at anything unknown or truncated.
 bool AcaiaArduinoBLE::decodeEvents(const uint8_t* events, int length){
     bool newWeight = false;
     int k = 0;
     while(k < length){
         uint8_t type = events[k];
-        int size = type == 0x05 ? 7 : type == 0x0B ? 3 : type == 0x07 ? 4 : 0;
+        int size = type == 0x05 ? 7 : type == 0x0B ? 3 : type == 0x07 ? 4
+                 : type == 0x06 || type == 0x08 ? 2 : 0;
         if(size == 0 || k + size > length){
             break;
         }
@@ -632,9 +660,23 @@ bool AcaiaArduinoBLE::decodeWeight(const uint8_t* payload){
     if(unit < 1 || unit > 4){
         return false; // not a valid weight, likely a corrupt frame
     }
-    _currentWeight = (((payload[1] & 0xff) << 8) + (payload[0] & 0xff))
+    float weight = (((payload[1] & 0xff) << 8) + (payload[0] & 0xff))
                     / pow(10, unit)
                     * ((payload[5] & 0x02) ? -1 : 1);
+    // With the tared cup lifted off, a Lunar AL012 drops the sign of a steady negative reading
+    // every other second (-59.3, 59.3, -59.3 ...). Keep it negative unless the reading persists.
+    if(weight > 1 && _currentWeight < -1 && fabs(weight + _currentWeight) < 0.5){
+        if(!_signFlipped){
+            _signFlipped = true;
+            _signFlip = millis();
+        }
+        if(millis() - _signFlip < SIGN_FLICKER_MS){
+            weight = -weight;
+        }
+    }else{
+        _signFlipped = false;
+    }
+    _currentWeight = weight;
     return true;
 }
 

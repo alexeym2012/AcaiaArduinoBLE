@@ -26,16 +26,18 @@
 #define MAX_PACKET_PERIOD_MS    5000
 #define CMD_SPACING_MS          100     // Protective minimum gap between Acaia commands.
 #define HANDSHAKE_RETRY_MS      500     // Alternate identify / notification request this often until weights arrive
-#define STREAM_STALL_MS         1000    // A NEW scale silent for this long is no longer ready; repeat the handshake
+#define STREAM_STALL_MS         1000    // An Acaia scale silent for this long is no longer ready; repeat the handshake
 #define SCAN_RESTART_MS         10000   // Restart a continuous scan this often to clear its duplicate filter
-#define RX_BUFFER_SIZE          128     // Reassembly buffer for the Acaia (NEW) notification stream
+#define RX_BUFFER_SIZE          128     // Reassembly buffer for the Acaia notification stream
+#define SIGN_FLICKER_MS         3000    // Longest an unchanged reading may flip its sign before it is believed
+#define POWER_OFF_HOLD_MS       2000    // Do not reconnect to a scale that has just said it is switching off
 #define MAX_FRAME_LENGTH        40      // Larger "EF DD" frames are treated as corrupt
 
 #include "Arduino.h"
 #include <ArduinoBLE.h>
 
 enum scale_type{
-    OLD,     // Lunar (pre-2021)
+    OLD,     // Lunar (pre-2021), Lunar USB-C AL008 / AL012
     NEW,     // Lunar (2021), Pyxis
     GENERIC, // BooKoo Themis, Decent, etc (ff11/ff12, binary protocol)
     FELICITA // Felicita Arc (ffe1, single-byte ASCII protocol)
@@ -65,7 +67,8 @@ class AcaiaArduinoBLE{
         bool writeCommand(const byte* data, int length, bool withResponse = false);
         void repeatHandshake();
 
-        // Stream reassembly for NEW (Lunar 2021 / Pyxis) scales
+        // Stream reassembly for Acaia (OLD and NEW) scales
+        bool isAcaia() const { return _type == OLD || _type == NEW; }
         static void onNotification(BLEDevice device, BLECharacteristic characteristic);
         void appendRx(const uint8_t* data, int length);
         bool parseRxBuffer();
@@ -98,6 +101,10 @@ class AcaiaArduinoBLE{
         unsigned long       _scanStarted;
         bool                _ackSeen;
         bool                _tareDone;
+        unsigned long       _signFlip;
+        bool                _signFlipped;
+        bool                _poweredOff;
+        unsigned long       _powerOffAt;
         uint8_t             _rxBuf[RX_BUFFER_SIZE];
         int                 _rxLen;
 };
