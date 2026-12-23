@@ -11,6 +11,7 @@
 #include "Arduino.h"
 #include "AcaiaArduinoBLE.h"
 #include <ArduinoBLE.h>
+#include <new>
 
 byte IDENTIFY[20]                   = { 0xef, 0xdd, 0x0b, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x31, 0x32, 0x33, 0x34, 0x9a, 0x6d };
 byte HEARTBEAT[7]                   = { 0xef, 0xdd, 0x00, 0x02, 0x00, 0x02, 0x00 };
@@ -31,6 +32,9 @@ byte STOP_TIMER_FELICITA[1]         = { 0x53 }; // 'Stop_Timer'
 byte RESET_TIMER_FELICITA[1]        = { 0x43 }; // 'Reset_Timer'
 byte WEIGHT_TIMER_MODE_FELICITA[1]  = { 0x32 }; // 'Weight+timer mode (known-good wake state)
 
+// Second byte of an acknowledgement (0x0B): result type in the low 5 bits, result in the high 3
+const byte ACK_TARE_DONE            = 0x80;
+
 // Helper struct layout to enable BLEWriteWithoutResponse (0x04) in stock ArduinoBLE
 struct RemoteCharAccess {
     void* vtable;
@@ -46,32 +50,62 @@ struct CharAccess {
     RemoteCharAccess* remote;
 };
 
+// BLECharacteristic has no assignment operator: "=" copies its pointer without taking a reference,
+// so ArduinoBLE frees the characteristic when the link drops and the next command uses freed
+// memory. Its copy constructor does take a reference.
+static void keep(BLECharacteristic& kept, const BLECharacteristic& found){
+    kept.~BLECharacteristic();
+    new (&kept) BLECharacteristic(found);
+}
+
 /* Generic commands from
    https://github.com/graphefruit/Beanconqueror/blob/master/src/classes/devices/felicita/constants.ts
 */
+
+AcaiaArduinoBLE* AcaiaArduinoBLE::_instance = nullptr;
 
 AcaiaArduinoBLE::AcaiaArduinoBLE(bool debug){
     _debug = debug;
     _currentWeight = 0;
     _connected = false;
     _packetPeriod = 0;
+    _lastHeartBeat = 0;
+    _lastPacket = 0;
+    _connectedAt = 0;
+    _hasWeight = false;
+    _lastWrite = 0;
+    _lastHandshake = 0;
+    _requestNext = false;
+    _scanning = false;
+    _scanStarted = 0;
+    _ackSeen = false;
+    _tareDone = false;
+    _rxLen = 0;
 }
 
-bool AcaiaArduinoBLE::init(String mac){
-
-    Serial.print("AcaiaArduinoBLE Library v");
-    Serial.print(LIBRARY_VERSION);
-    Serial.println(" reinitializing...");
+// By default this scans for 100 ms and stops. With keepScanning it returns immediately and leaves
+// the scan running: call it on every loop pass while disconnected, so that a scale is found at its
+// next advertisement instead of only when one happens to fall inside a short scan window.
+bool AcaiaArduinoBLE::init(String mac, bool keepScanning){
 
     unsigned long start = millis();
     _lastPacket = 0;
+    _hasWeight = false;
 
-    if (mac == ""){
-        BLE.scan();
-    }else if (!BLE.scanForAddress(mac)){
-        Serial.print("Failed to find ");
-        Serial.println(mac);
-        return false;
+    if(!_scanning || start - _scanStarted >= SCAN_RESTART_MS){
+        Serial.print("AcaiaArduinoBLE Library v");
+        Serial.print(LIBRARY_VERSION);
+        Serial.println(" reinitializing...");
+
+        if (mac == ""){
+            BLE.scan();
+        }else if (!BLE.scanForAddress(mac)){
+            Serial.print("Failed to find ");
+            Serial.println(mac);
+            return false;
+        }
+        _scanning = true;
+        _scanStarted = start;
     }
     
     do{
@@ -90,22 +124,27 @@ bool AcaiaArduinoBLE::init(String mac){
 
         if (peripheral && isScaleName(peripheral.localName())) {
             BLE.stopScan();
+            _scanning = false;
+
+            // A scale left connected stops advertising and could never be found again.
+            auto fail = [&](const char* reason){
+                Serial.println(reason);
+                peripheral.disconnect();
+                return false;
+            };
 
             Serial.println("Connecting ...");
             if (peripheral.connect()) {
                 Serial.println("Connected");
             } else {
-                Serial.println("Failed to connect!");
-                return false;
+                return fail("Failed to connect!");
             }
 
             Serial.println("Discovering attributes ...");
             if (peripheral.discoverAttributes()) {
                 Serial.println("Attributes discovered");;
             } else {
-                Serial.println("Attribute discovery failed!");
-                peripheral.disconnect();
-                return false;
+                return fail("Attribute discovery failed!");
             }
 
             if(_debug){
@@ -128,27 +167,26 @@ bool AcaiaArduinoBLE::init(String mac){
             if(peripheral.characteristic(READ_CHAR_OLD_VERSION).canSubscribe()){
                 Serial.println("Old version Acaia Detected");
                 _type   = OLD;
-                _write  = peripheral.characteristic(WRITE_CHAR_OLD_VERSION);
-                _read   = peripheral.characteristic(READ_CHAR_OLD_VERSION);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_OLD_VERSION));
+                keep(_read,  peripheral.characteristic(READ_CHAR_OLD_VERSION));
             }else if(peripheral.characteristic(READ_CHAR_NEW_VERSION).canSubscribe()){
                 Serial.println("New version Acaia Detected");
                 _type   = NEW;
-                _write  = peripheral.characteristic(WRITE_CHAR_NEW_VERSION);
-                _read   = peripheral.characteristic(READ_CHAR_NEW_VERSION);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_NEW_VERSION));
+                keep(_read,  peripheral.characteristic(READ_CHAR_NEW_VERSION));
             } else if(peripheral.characteristic(READ_CHAR_GENERIC).canSubscribe()){
                 Serial.println("Generic Scale Detected");
                 _type   = GENERIC;
-	            _write  = peripheral.characteristic(WRITE_CHAR_GENERIC);
-	            _read   = peripheral.characteristic(READ_CHAR_GENERIC);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_GENERIC));
+                keep(_read,  peripheral.characteristic(READ_CHAR_GENERIC));
             } else if(peripheral.characteristic(READ_CHAR_FELICITA).canSubscribe()){
                 Serial.println("Felicita Arc Detected");
                 _type   = FELICITA;
-                _write  = peripheral.characteristic(WRITE_CHAR_FELICITA);
-                _read   = peripheral.characteristic(READ_CHAR_FELICITA);
+                keep(_write, peripheral.characteristic(WRITE_CHAR_FELICITA));
+                keep(_read,  peripheral.characteristic(READ_CHAR_FELICITA));
             }
             else{
-                Serial.println("unable to determine scale type");
-                return false;
+                return fail("unable to determine scale type");
             }
             // Enable non-blocking writeCmd in stock ArduinoBLE by setting BLEWriteWithoutResponse flag (0x04)
             CharAccess* ca = (CharAccess*)(void*)&_write;
@@ -156,47 +194,59 @@ bool AcaiaArduinoBLE::init(String mac){
                 ca->remote->properties |= 0x04;
             }
 
+            // NEW-style scales stream messages that can be split across (or packed into)
+            // notifications, so capture every notification instead of only the latest one.
+            _rxLen = 0;
+            if(_type == NEW){
+                _instance = this;
+                _read.setEventHandler(BLEUpdated, onNotification);
+            }
+
             if(!_read.canSubscribe()){
-                Serial.println("unable to subscribe to READ");
-                return false;
+                return fail("unable to subscribe to READ");
             }else if(!_read.subscribe()){
-                Serial.println("subscription failed");
-                return false;
+                return fail("subscription failed");
             }else {
                 Serial.println("subscribed!");
             }
+            _lastWrite = millis(); // identify is unreliable right after subscribing, so space it too
         
             if(_type == OLD || _type == NEW){
-                if(_write.writeValue(IDENTIFY, sizeof(IDENTIFY))){
+                if(writeCommand(IDENTIFY, sizeof(IDENTIFY), true)){
                     Serial.println("identify write successful");
                 }else{
-                    Serial.println("identify write failed");
-                    return false; 
+                    return fail("identify write failed");
                 }
-                if(_write.writeValue(NOTIFICATION_REQUEST, sizeof(NOTIFICATION_REQUEST))){
+                if(writeCommand(NOTIFICATION_REQUEST, sizeof(NOTIFICATION_REQUEST), true)){
                     Serial.println("notification request write successful");
                 }else{
-                    Serial.println("notification request write failed");
-                return false; 
-                                }
+                    return fail("notification request write failed");
+                }
             }else if(_type == FELICITA){
                 // Wake the Felicita into a deterministic, known-good mode
                 // (weight + timer) instead of whatever IDENTIFY used to leave it in.
                 if(_write.writeValue(WEIGHT_TIMER_MODE_FELICITA, sizeof(WEIGHT_TIMER_MODE_FELICITA))){
                     Serial.println("felicita weight+timer mode set");
                 }else{
-                    Serial.println("felicita mode set failed");
-                    return false;
+                    return fail("felicita mode set failed");
                 }
             }
+            _peripheral = peripheral;
             _connected = true;
+            _connectedAt = millis();
+            _lastHandshake = _connectedAt;
+            _requestNext = false;
+            _ackSeen = false;
             _packetPeriod = 0;
             return true;
         }
-    }while(millis() - start < 100);
+    }while(!keepScanning && millis() - start < 100);
 
-    Serial.println("failed to find scale");
-    BLE.stopScan(); // Clean up and stop the BLE hardware scan before exiting!
+    if(!keepScanning){
+        Serial.println("failed to find scale");
+        BLE.stopScan(); // Clean up and stop the BLE hardware scan before exiting!
+        _scanning = false;
+    }
     return false;    
 }
 
@@ -206,10 +256,11 @@ bool AcaiaArduinoBLE::init(String mac){
 // leaking adjacent memory to the scale as extra commands.
 bool AcaiaArduinoBLE::tare(){
     bool ok;
+    _tareDone = false;
     switch(_type){
-        case GENERIC:  ok = _write.writeValue(TARE_GENERIC,  sizeof(TARE_GENERIC),  false); break;
-        case FELICITA: ok = _write.writeValue(TARE_FELICITA, sizeof(TARE_FELICITA), false); break;
-        default:       ok = _write.writeValue(TARE_ACAIA,    sizeof(TARE_ACAIA),    false); break;
+        case GENERIC:  ok = writeCommand(TARE_GENERIC,  sizeof(TARE_GENERIC)); break;
+        case FELICITA: ok = writeCommand(TARE_FELICITA, sizeof(TARE_FELICITA)); break;
+        default:       ok = writeCommand(TARE_ACAIA,    sizeof(TARE_ACAIA)); break;
     }
     if(ok){
           Serial.println("tare write successful");
@@ -224,9 +275,9 @@ bool AcaiaArduinoBLE::tare(){
 bool AcaiaArduinoBLE::startTimer(){
     bool ok;
     switch(_type){
-        case GENERIC:  ok = _write.writeValue(START_TIMER_GENERIC,  sizeof(START_TIMER_GENERIC),  false); break;
-        case FELICITA: ok = _write.writeValue(START_TIMER_FELICITA, sizeof(START_TIMER_FELICITA), false); break;
-        default:       ok = _write.writeValue(START_TIMER,          sizeof(START_TIMER),          false); break;
+        case GENERIC:  ok = writeCommand(START_TIMER_GENERIC,  sizeof(START_TIMER_GENERIC)); break;
+        case FELICITA: ok = writeCommand(START_TIMER_FELICITA, sizeof(START_TIMER_FELICITA)); break;
+        default:       ok = writeCommand(START_TIMER,          sizeof(START_TIMER)); break;
     }
     if(ok){
 	    Serial.println("start timer write successful");
@@ -241,9 +292,9 @@ bool AcaiaArduinoBLE::startTimer(){
 bool AcaiaArduinoBLE::stopTimer(){
     bool ok;
     switch(_type){
-        case GENERIC:  ok = _write.writeValue(STOP_TIMER_GENERIC,  sizeof(STOP_TIMER_GENERIC),  false); break;
-        case FELICITA: ok = _write.writeValue(STOP_TIMER_FELICITA, sizeof(STOP_TIMER_FELICITA), false); break;
-        default:       ok = _write.writeValue(STOP_TIMER,          sizeof(STOP_TIMER),          false); break;
+        case GENERIC:  ok = writeCommand(STOP_TIMER_GENERIC,  sizeof(STOP_TIMER_GENERIC)); break;
+        case FELICITA: ok = writeCommand(STOP_TIMER_FELICITA, sizeof(STOP_TIMER_FELICITA)); break;
+        default:       ok = writeCommand(STOP_TIMER,          sizeof(STOP_TIMER)); break;
     }
     if(ok){
         Serial.println("stop timer write successful");
@@ -258,9 +309,9 @@ bool AcaiaArduinoBLE::stopTimer(){
 bool AcaiaArduinoBLE::resetTimer(){
     bool ok;
     switch(_type){
-        case GENERIC:  ok = _write.writeValue(RESET_TIMER_GENERIC,  sizeof(RESET_TIMER_GENERIC),  false); break;
-        case FELICITA: ok = _write.writeValue(RESET_TIMER_FELICITA, sizeof(RESET_TIMER_FELICITA), false); break;
-        default:       ok = _write.writeValue(RESET_TIMER,          sizeof(RESET_TIMER),          false); break;
+        case GENERIC:  ok = writeCommand(RESET_TIMER_GENERIC,  sizeof(RESET_TIMER_GENERIC)); break;
+        case FELICITA: ok = writeCommand(RESET_TIMER_FELICITA, sizeof(RESET_TIMER_FELICITA)); break;
+        default:       ok = writeCommand(RESET_TIMER,          sizeof(RESET_TIMER)); break;
     }
     if(ok){
         Serial.println("reset timer write successful");
@@ -273,7 +324,7 @@ bool AcaiaArduinoBLE::resetTimer(){
 }
 
 bool AcaiaArduinoBLE::tareStartTimer(){
-    if(_write.writeValue(TARE_START_TIMER_BOOKOO, 6, false)){
+    if(writeCommand(TARE_START_TIMER_BOOKOO, sizeof(TARE_START_TIMER_BOOKOO))){
           Serial.println("tare and start timer write successful");
           return true;
     }else{
@@ -285,8 +336,9 @@ bool AcaiaArduinoBLE::tareStartTimer(){
 
 bool AcaiaArduinoBLE::beep(){
 
+    _tareDone = false;
     // for acaia's, use the tare command to generate the beep
-    if(_write.writeValue((_type == GENERIC ? BEEP_LEVEL_1_BOOKOO : TARE_ACAIA), 6, false)){
+    if(writeCommand((_type == GENERIC ? BEEP_LEVEL_1_BOOKOO : TARE_ACAIA), 6)){
           Serial.println("beep write successful");
           return true;
     }else{
@@ -296,8 +348,23 @@ bool AcaiaArduinoBLE::beep(){
     }
 }
 
+bool AcaiaArduinoBLE::beepTares(){
+    // beep() sends the Acaia tare command, which only tares Acaia scales.
+    return _type == OLD || _type == NEW;
+}
+
+// A successful write only means the scale's Bluetooth module took the bytes. The Lunar 2021 also
+// acknowledges a tare once it has performed it, which is the evidence that it actually beeped.
+bool AcaiaArduinoBLE::confirmsTare(){
+    return _type == NEW && _ackSeen;
+}
+
+bool AcaiaArduinoBLE::tareDone(){
+    return _tareDone;
+}
+
 bool AcaiaArduinoBLE::heartbeat(){
-    if(_write.writeValue(HEARTBEAT, 7, false)){
+    if(writeCommand(HEARTBEAT, sizeof(HEARTBEAT))){
         _lastHeartBeat = millis();
         return true;
     }else{
@@ -319,25 +386,33 @@ bool AcaiaArduinoBLE::heartbeatRequired(){
 bool AcaiaArduinoBLE::isConnected(){
     return _connected;
 }
+
+// Whether the scale can be expected to act on commands. A NEW scale accepts writes but ignores
+// tare and timer commands until its handshake completes, which streaming weights confirm.
+bool AcaiaArduinoBLE::isReady(){
+    return _connected && (_type != NEW || (_hasWeight && millis() - _lastPacket <= STREAM_STALL_MS));
+}
+
 bool AcaiaArduinoBLE::newWeightAvailable(){
     bool newWeightPacket = false;
 
-    //check how long its been since we last got a response
-    if(_lastPacket && millis()-_lastPacket > MAX_PACKET_PERIOD_MS){
-        Serial.println("timeout!");
-        //reset connection
+    if(_connected && !_peripheral.connected()){
+        Serial.println("connection lost");
         _connected = false;
-        BLE.disconnect();
         return false;
+    }
+
+    if(NEW == _type){
+        BLE.poll(); // deliver any pending notifications to onNotification()
+        newWeightPacket = parseRxBuffer();
     }else if(_read.valueUpdated()){
         byte input[] = {0,0,0,0,0,0,0,0,0,0,0,0,0};
         int l = _read.valueLength();
 
         // Get packet
         if(10 >= l ||                       //10 byte packets for pre-2021 lunar
-          (13 >= l && OLD != _type) ||      //13 byte packets for pyxis and older lunar 2021 fw
+          (13 >= l && OLD != _type) ||      //13 byte packets
           (14 == l && OLD == _type) ||      //14 byte packets for lunar 2021 AL008
-          (17 == l && NEW == _type) ||      //17 byte packets for newer lunar 2021 fw
           (20 == l && GENERIC == _type) ||  //20 byte packets for generic scales
           (18 == l && FELICITA == _type)    //18 byte packets for Felicita Arc
         ){
@@ -347,24 +422,13 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
                 Serial.print(l);
                 Serial.print(": 0x");
 
-                printData(input, l);
+                printData(input, (l > 13) ? 13 : l);
                 Serial.println();
             }
         }
 
-        // Parse New style data packet
-        if (NEW == _type && (13 == l || 17 == l) && input[4] == 0x05)
-        {
-            //Grab weight bytes (5 and 6) 
-            // apply scaling based on the unit byte (9)
-            // get sign byte (10)
-            _currentWeight = (((input[6] & 0xff) << 8) + (input[5] & 0xff)) 
-                            / pow(10,input[9])
-                            * ((input[10] & 0x02) ? -1 : 1);
-            newWeightPacket = true;
-
         // Parse old style data packet
-        }else if( OLD == _type && (l == 10 || l == 14)){
+        if( OLD == _type && (l == 10 || l == 14)){
             //Grab weight bytes (2 and 3),
             // apply scaling based on the unit byte (6)
             // get sign byte (7)
@@ -397,18 +461,183 @@ bool AcaiaArduinoBLE::newWeightAvailable(){
                   + (input[8] - 0x30) * 0.01 );
             newWeightPacket = true;
         }
-        if(newWeightPacket){
-            if(_lastPacket){
-                _packetPeriod = millis() - _lastPacket;
-            }
-            _lastPacket = millis();
-        }
-        return newWeightPacket;
     }
-    else{
-        return false;
+
+    if(newWeightPacket){
+        if(_hasWeight){
+            _packetPeriod = millis() - _lastPacket;
+        }
+        _lastPacket = millis();
+        _hasWeight = true;
+        _requestNext = false; // a later stall starts again with identify
+    }else if(_connected && (_hasWeight || NEW == _type)
+          && millis() - (_hasWeight ? _lastPacket : _connectedAt) > MAX_PACKET_PERIOD_MS){
+        Serial.println(_hasWeight ? "timeout!" : "no weight since connect");
+        _connected = false;
+        BLE.disconnect();
+    }else if(_connected && NEW == _type && !isReady() && millis() - _lastHandshake >= HANDSHAKE_RETRY_MS
+          && (!_hasWeight || millis() - _lastPacket < STREAM_STALL_MS + 2 * HANDSHAKE_RETRY_MS)){
+        repeatHandshake();
+    }
+    return newWeightPacket;
+}
+
+// The scale can miss either handshake message even though the write succeeds. It then stays
+// connected but sends no weights and may ignore every command. Other Acaia clients repeat these
+// messages; do so only while no weights arrive, one at a time to keep the caller responsive.
+// A stream that stops gets one identify and one request: the link may be dead, and ArduinoBLE
+// blocks once its few transmit buffers are full of unsent commands.
+void AcaiaArduinoBLE::repeatHandshake(){
+    if(_requestNext){
+        writeCommand(NOTIFICATION_REQUEST, sizeof(NOTIFICATION_REQUEST));
+    }else{
+        Serial.println("no weights, repeating handshake");
+        writeCommand(IDENTIFY, sizeof(IDENTIFY));
+    }
+    _requestNext = !_requestNext;
+    _lastHandshake = millis();
+}
+
+// Space Acaia commands as a precaution against back-to-back command loss.
+// This timing has not been established as the cause of intermittent missing beeps.
+bool AcaiaArduinoBLE::writeCommand(const byte* data, int length, bool withResponse){
+    if(_type == OLD || _type == NEW){
+        while(millis() - _lastWrite < CMD_SPACING_MS){
+            BLE.poll(); // keep receiving notifications while waiting
+        }
+    }
+    bool ok = _write.writeValue(data, length, withResponse);
+    _lastWrite = millis();
+    return ok;
+}
+
+void AcaiaArduinoBLE::onNotification(BLEDevice device, BLECharacteristic characteristic){
+    if(_instance){
+        _instance->appendRx(characteristic.value(), characteristic.valueLength());
     }
 }
+
+void AcaiaArduinoBLE::appendRx(const uint8_t* data, int length){
+    if(!data || length <= 0){
+        return;
+    }
+    if(_debug){
+        Serial.print("rx ");
+        Serial.print(length);
+        Serial.print(": 0x");
+        printData(data, length);
+        Serial.println();
+    }
+    if(length >= RX_BUFFER_SIZE){
+        data += length - RX_BUFFER_SIZE;
+        length = RX_BUFFER_SIZE;
+        _rxLen = 0;
+    }else if(_rxLen + length > RX_BUFFER_SIZE){
+        // Drop the oldest bytes to make room
+        int drop = _rxLen + length - RX_BUFFER_SIZE;
+        memmove(_rxBuf, _rxBuf + drop, _rxLen - drop);
+        _rxLen -= drop;
+    }
+    memcpy(_rxBuf + _rxLen, data, length);
+    _rxLen += length;
+}
+
+// The Lunar 2021 uses a Microchip BM70 "transparent UART" BLE module, which
+// forwards the scale's serial stream in arbitrarily sized notifications: one
+// message may be split over several notifications, or several messages may
+// share one. Reassemble the stream and extract every complete frame:
+//   EF DD <cmd> <len> <len-1 bytes: type + payload> <ck1> <ck2>   (len + 5 bytes)
+// Returns true if at least one weight message was decoded.
+bool AcaiaArduinoBLE::parseRxBuffer(){
+    bool newWeight = false;
+    int i = 0;
+
+    while(true){
+        // Find the next header
+        while(i + 1 < _rxLen && !(_rxBuf[i] == 0xEF && _rxBuf[i + 1] == 0xDD)){
+            i++;
+        }
+        if(_rxLen - i < 4){
+            break; // need header, cmd and len to know the frame size
+        }
+        int len = _rxBuf[i + 3];
+        int frameLength = len + 5;
+        if(len < 1 || frameLength > MAX_FRAME_LENGTH){
+            i += 2; // implausible frame, resync on the next header
+            continue;
+        }
+        if(_rxLen - i < frameLength){
+            break; // wait for the rest of the frame
+        }
+
+        uint8_t ck1 = 0, ck2 = 0;
+        for(int k = 0; k < len; k++){
+            if(k & 1){
+                ck2 += _rxBuf[i + 3 + k];
+            }else{
+                ck1 += _rxBuf[i + 3 + k];
+            }
+        }
+        if(ck1 != _rxBuf[i + 3 + len] || ck2 != _rxBuf[i + 4 + len]){
+            if(_debug){
+                Serial.println("invalid frame checksum");
+            }
+            i += 2; // a bad length may span valid frames; search again, don't consume it
+            continue;
+        }
+
+        // Event message (0x0C): one or more sub-events after the length byte
+        if(_rxBuf[i + 2] == 0x0C && decodeEvents(&_rxBuf[i + 4], len - 1)){
+            newWeight = true;
+        }
+        i += frameLength;
+    }
+
+    if(i > 0){
+        memmove(_rxBuf, _rxBuf + i, _rxLen - i);
+        _rxLen -= i;
+    }
+    return newWeight;
+}
+
+// An event message can bundle sub-events, e.g. a weight (0x05) after one or more
+// command acknowledgements (0x0B) or before a timer event (0x07). Walk the known
+// sizes (type byte included) and stop at anything unknown or truncated.
+bool AcaiaArduinoBLE::decodeEvents(const uint8_t* events, int length){
+    bool newWeight = false;
+    int k = 0;
+    while(k < length){
+        uint8_t type = events[k];
+        int size = type == 0x05 ? 7 : type == 0x0B ? 3 : type == 0x07 ? 4 : 0;
+        if(size == 0 || k + size > length){
+            break;
+        }
+        if(type == 0x05 && decodeWeight(&events[k + 1])){
+            newWeight = true;
+        }
+        if(type == 0x0B){
+            _ackSeen = true;
+            if(events[k + 2] == ACK_TARE_DONE){
+                _tareDone = true;
+            }
+        }
+        k += size;
+    }
+    return newWeight;
+}
+
+// payload: weight bytes 0-1 (little endian), unit/decimals byte 4, sign byte 5
+bool AcaiaArduinoBLE::decodeWeight(const uint8_t* payload){
+    uint8_t unit = payload[4];
+    if(unit < 1 || unit > 4){
+        return false; // not a valid weight, likely a corrupt frame
+    }
+    _currentWeight = (((payload[1] & 0xff) << 8) + (payload[0] & 0xff))
+                    / pow(10, unit)
+                    * ((payload[5] & 0x02) ? -1 : 1);
+    return true;
+}
+
 bool AcaiaArduinoBLE::isScaleName(String name){
     String nameShort = name.substring(0,5);
 
