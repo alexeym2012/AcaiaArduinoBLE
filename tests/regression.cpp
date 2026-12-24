@@ -21,6 +21,11 @@ void setBrewingState(bool);
 void calculateEndTime(Shot*);
 float seconds_f();
 float shotElapsed_s();
+void updateGoal();
+float stopWeight();
+bool machineBrewing();
+float readWeight();
+void learnOffset();
 #include SHOTSTOPPER_SKETCH
 
 using Bytes = std::vector<uint8_t>;
@@ -108,6 +113,9 @@ void reset() {
     lastWeight_ms = 0;
     hasWeight = false;
     warnedStaleWeight = false;
+    hasFinalWeight = false;
+    tareLoss = lastRaw = lastRate = takeoverWeight = 0;
+    startZeroSeen = watchingTare = false;
 }
 
 void feed(const Bytes& bytes) { scale._read.notify(bytes); }
@@ -787,7 +795,7 @@ void heldPaddleCompletionTests() {
             assert(shot.brewing && logCount("shot started") == 2 && tareCount() == 2);
             runUntil(millis() + 3300, true);
             assert(buttonLatched && mock::outputs[OUT] == HIGH);
-            assert(logCount("beep write successful") == 1);
+            assert(logCount("beep write successful") == (scale._type == FELICITA ? 0 : 1)); // it knows no beep
             assert(tareCount() == 2);
         }
     }
@@ -1094,7 +1102,7 @@ void finalWeightWindowTests() {
         setBrewingState(false);
         releasePaddle();
         auto end = millis();
-        mock::now = end + (inTime ? 3200 : 5200);
+        mock::now = end + (inTime ? 3200 : 10200);
         feed(weight(365));
         scaleConnected_task();
         assert((weightOffset > 1.9f) == inTime);
@@ -1117,6 +1125,106 @@ void finalWeightWindowTests() {
     std::puts("final weight only looked for right after the shot: PASS");
 }
 
+// A shot that ended by weight at the stop weight; then these weights, one every 200 ms.
+void afterShot(float offset, float endWeight, const std::vector<uint16_t>& tenths) {
+    reset();
+    weightOffset = offset;
+    currentWeight = endWeight;
+    shot.end = WEIGHT;
+    shot.brewing = false;
+    shot.start_timestamp_s = 1;
+    setBrewingState(false);
+    releasePaddle();
+    mock::now += 3200;
+    for (auto w : tenths) {
+        mock::now += 200;
+        feed(weight(w));
+        scaleConnected_task();
+    }
+}
+
+void learningTests() {
+    if (MOMENTARY || TIMER_ONLY) return;
+    auto near = [](float expected) { return std::abs(weightOffset - expected) < 0.05f; };
+    afterShot(5, 31, std::vector<uint16_t>(10, 311)); // correction too big: it ends 5 g short
+    assert(near(0.1f));
+    std::vector<uint16_t> drip;                       // goes on dripping long after the stop
+    for (int i = 0; i < 20; ++i) drip.push_back(400 + i);
+    drip.insert(drip.end(), 10, 420);
+    afterShot(1.5f, 34.5f, drip);
+    assert(near(7.5f));
+    afterShot(1.5f, 34.5f, {365, 365, 0, 0, 0, 0, 0, 0}); // cup lifted: the weight before that counts
+    assert(near(2.0f));
+    afterShot(1.5f, 34.5f, std::vector<uint16_t>(40, 0)); // cup lifted at once: nothing to learn
+    assert(near(1.5f));
+    weightOffset = 8; // learned with a big goal: a small shot must not end at its start
+    goalWeight = 10;
+    assert(stopWeight() == 5);
+    std::puts("offset learned after a short shot and after much dripping: PASS");
+}
+
+void coffeeBeforeTakeoverTest() {
+    if (MOMENTARY || TIMER_ONLY) return;
+    reset();
+    auto start = pressToStart();
+    float cup = 0, erased = 0;
+    for (int t = 200; t < 40000 && shot.brewing; t += 200) {
+        if (buttonLatched && !erased) erased = cup; // the takeover beep is a tare
+        cup = std::max(0, t - 1500) * 0.0015f;
+        mock::now = start + t;
+        feed(weight(static_cast<uint16_t>(std::lround((cup - erased) * 10))));
+        scaleConnected_task();
+    }
+    assert(!shot.brewing && erased > 1.5f && logCount("ShotEnded by weight") == 1);
+    assert(cup > 33.5f && cup < 36);
+    // A light cup put on after the start is no coffee: the takeover tare must simply remove it.
+    reset();
+    start = pressToStart();
+    float tare = 0;
+    cup = 0;
+    for (int t = 200; t < 40000 && shot.brewing; t += 200) {
+        if (buttonLatched) tare = 20;
+        cup = std::max(0, t - 5000) * 0.0015f;
+        mock::now = start + t;
+        feed(weight(static_cast<uint16_t>(std::lround((cup + (t >= 1500 ? 20 : 0) - tare) * 10))));
+        scaleConnected_task();
+    }
+    assert(!shot.brewing && logCount("ShotEnded by weight") == 1);
+    assert(cup > 33.5f && cup < 36);
+    std::puts("coffee in the cup before the takeover tare is counted: PASS");
+}
+
+void machineStoppedByItselfTest() {
+    if (!MOMENTARY || TIMER_ONLY) return;
+    reset();
+    shot.end = TIME;
+    shot.brewing = false;
+    setBrewingState(false);
+    bool pulsed = std::any_of(mock::events.begin(), mock::events.end(),
+                              [](const mock::Event& e) { return e.kind == "gpio" && e.value == HIGH; });
+    assert(pulsed); // without a reed switch it cannot be known, so the pulse is sent
+    std::puts("stop pulse of a button machine: PASS");
+}
+
+void longShotTest() {
+    if (TIMER_ONLY) return;
+    reset();
+    shot.start_timestamp_s = 1;
+    shot.datapoints = MAX_DATAPOINTS;
+    for (int i = 0; i < MAX_DATAPOINTS; ++i) { shot.time_s[i] = i * 0.01f; shot.weight[i] = 1; }
+    feed(weight(10));
+    scaleConnected_task();
+    assert(shot.datapoints <= MAX_DATAPOINTS);
+    std::puts("more weights than the arrays hold: PASS");
+}
+
+void felicitaBeepTest() {
+    reset();
+    scale._type = FELICITA;
+    assert(scale.beep() && mock::writes.empty());
+    std::puts("no Acaia command to a Felicita: PASS");
+}
+
 void runAll() {
     parserTests();
     watchdogTests();
@@ -1137,6 +1245,11 @@ void runAll() {
     al012Tests();
     suddenFlowTests();
     finalWeightWindowTests();
+    learningTests();
+    coffeeBeforeTakeoverTest();
+    machineStoppedByItselfTest();
+    longShotTest();
+    felicitaBeepTest();
 }
 
 int main() {

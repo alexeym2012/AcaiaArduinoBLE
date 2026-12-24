@@ -9,6 +9,7 @@
 
 using byte = uint8_t;
 using std::abs;
+using std::min;
 constexpr int HEX = 16, HIGH = 1, LOW = 0, INPUT_PULLUP = 2, OUTPUT = 3;
 
 class String : public std::string {

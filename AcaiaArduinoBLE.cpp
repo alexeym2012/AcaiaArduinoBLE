@@ -350,6 +350,10 @@ bool AcaiaArduinoBLE::tareStartTimer(){
 
 bool AcaiaArduinoBLE::beep(){
 
+    if(_type == FELICITA){
+        // No beep command is known, and every byte of an Acaia tare would be taken for a command of its own.
+        return true;
+    }
     _tareDone = false;
     // for acaia's, use the tare command to generate the beep
     if(writeCommand((_type == GENERIC ? BEEP_LEVEL_1_BOOKOO : TARE_ACAIA), 6)){

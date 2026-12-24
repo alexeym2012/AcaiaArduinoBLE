@@ -24,7 +24,7 @@
 #include <AcaiaArduinoBLE.h>
 #include <EEPROM.h>
 
-#define MAX_OFFSET 5                // In case an error in brewing occured
+#define MAX_OFFSET 10               // In case an error in brewing occured
 #define MIN_SHOT_DURATION_S 3       //Useful for flushing the group.
                                     // This ensure that the system will ignore
                                     // "shots" that last less than this duration
@@ -43,8 +43,16 @@
 #define TARE_CONFIRM_TIMEOUT_MS 1500 // Stop the shot if the takeover tare is not confirmed in time
 #define STOP_TIMER_RESEND_MS  1000  // Resend the idempotent timer stop once; scales occasionally ignore it
 #define DRIP_DELAY_S          3     // Time after the shot ended to measure the final weight
-#define FINAL_WEIGHT_WINDOW_S 2     //  ...and how much longer to look for it before giving up
+#define FINAL_WEIGHT_WINDOW_S 7     //  ...and how much longer it may go on dripping
+#define SETTLED_BAND_G        0.2   // The dripping is over when the weight rises less than this
+#define SETTLED_MS            1000  //  ...in this time
+#define MAX_UNDERSHOOT_G      3     // A shot that ended further below its stop weight says nothing about dripping
+#define MAX_SETTLE_DROP_G     1.5   // A cup that got lighter by more than this was lifted, or a hand pressed on the scale
 #define MAX_WEIGHT_STEP_G     5     // A bigger step between two readings may be a knock; wait for the next one
+#define TARE_DROP_G           0.4   // A fall of the reading by this much after the takeover beep is its tare
+#define TARE_WATCH_MS         2000  // Longest after the beep that its tare can take effect
+#define MAX_FLOW_GPS          10    // Coffee does not flow faster than this; more is a hand on the scale
+#define MAX_DATAPOINTS        1000
 
 #define EEPROM_SIZE 2  // This is 1-Byte
 #define WEIGHT_ADDR 0  // Use the first byte of EEPROM to store the goal weight
@@ -115,6 +123,17 @@ unsigned long tareRetry_ms = 0;
 unsigned long lastTareConfirm_ms = 0;
 int tareConfirmSamples = 0;
 bool shotLearnable = false;
+float finalWeight = 0;       // last plausible weight after the shot
+float learnedWeight = 0;     //  ...and the one that the offset was learned from
+bool hasFinalWeight = false;
+unsigned long finalSince_ms = 0;
+// The takeover beep of an Acaia is a tare. Coffee that was already in the cup is added to every later reading.
+float tareLoss = 0;
+bool startZeroSeen = false;  // the shot-start tare worked, so the reading at takeover is coffee and not the cup
+bool watchingTare = false;
+unsigned long tareWatch_ms = 0;
+float takeoverWeight = 0;
+float lastRaw = 0, lastRate = 0;
 int tareRetries = 0;
 unsigned long tareSent_ms = 0;
 bool stopTimerResendPending = false;
@@ -139,11 +158,13 @@ struct Shot {
   float shotTimer;         // Reset when the final drip measurement is made
   float end_s;             // Number of seconds after the shot started
   float expected_end_s;    // Estimated duration of the shot
-  float weight[1000];      // A scatter plot of the weight measurements, along with time_s[]
-  float time_s[1000];      // Number of seconds after the shot starte
+  float weight[MAX_DATAPOINTS]; // A scatter plot of the weight measurements, along with time_s[]
+  float time_s[MAX_DATAPOINTS]; // Number of seconds after the shot starte
   int datapoints;          // Number of datapoitns in the scatter plot
   bool brewing;            // True when actively brewing, otherwise false
   ENDTYPE end;
+  float stopWeight;        // The weight that this shot had to reach, when it ended
+  float endWeight;         // The last weight before it ended
 };
 
 //Initialize shot
@@ -217,6 +238,9 @@ void loop() {
     // Keep following the paddle, so releasing it while disconnected re-arms the next shot.
     updatePaddle();
 
+    // Also without a scale: the goal must survive if the machine is switched off before one connects
+    updateGoal();
+
     // The machine is already released: connecting can block for a few seconds.
     setColor(RED);
     currentWeight = 0;
@@ -224,6 +248,74 @@ void loop() {
       setColor(YELLOW);
     }
   }
+}
+
+// Check for setpoint updates from the phone
+void updateGoal(){
+  BLE.poll();
+  if (weightCharacteristic.written()) {
+    Serial.print("goal weight updated from ");
+    Serial.print(goalWeight);
+    Serial.print(" to ");
+    goalWeight = weightCharacteristic.value();
+    Serial.println(goalWeight);
+    EEPROM.write(WEIGHT_ADDR, goalWeight); //1 byte, 0-255
+    EEPROM.commit();
+  }
+}
+
+// The weight at which the shot is stopped. An offset learned with a big goal must not end a small shot at once.
+float stopWeight(){
+  return goalWeight - min(weightOffset, goalWeight/2.0f);
+}
+
+// Only the reed switch knows whether water runs. The pulse that stops a brewing machine would start an idle one.
+// A closed switch answers at once; an open one is watched for as long as the debouncing of the button takes.
+bool machineBrewing(){
+  if(!REEDSWITCH){
+    return true;
+  }
+  for(int i=0; i<BUTTON_STATE_ARRAY_LENGTH; i++){
+    if(!digitalRead(in)){
+      return true;
+    }
+    delay(BUTTON_READ_PERIOD_MS);
+  }
+  return false;
+}
+
+// Reads the scale, and finds out how much coffee the tare of the takeover beep has erased.
+float readWeight(){
+  float raw = scale.getWeight();
+  float dt = hasWeight ? (millis() - lastWeight_ms)/1000.0 : 0;
+
+  if(shot.brewing && !buttonLatched){
+    if(fabs(raw) <= TARE_CONFIRM_BAND_G){
+      startZeroSeen = true;
+    }else if(raw - lastRaw > 1 + MAX_FLOW_GPS*dt){
+      startZeroSeen = false; // too fast for coffee: a cup was put on
+    }
+  }
+  if(watchingTare){
+    unsigned long sinceBeep = millis() - tareWatch_ms;
+    bool coffeeOnly = lastRaw <= takeoverWeight + 1 + MAX_FLOW_GPS*sinceBeep/1000.0;
+    if(sinceBeep > TARE_WATCH_MS || !shot.brewing){
+      watchingTare = false;
+    }else if(coffeeOnly && lastRaw - raw >= TARE_DROP_G && raw > -1){
+      // The coffee went on flowing between the two readings
+      float expected = lastRaw + constrain(lastRate, 0, MAX_FLOW_GPS)*dt;
+      tareLoss += expected - raw;
+      lastRate = 0;
+      lastRaw = raw;
+      Serial.print("(tare took ");
+      Serial.print(tareLoss);
+      Serial.print("g of coffee into account) ");
+      return raw + tareLoss;
+    }
+  }
+  lastRate = dt > 0 ? (raw - lastRaw)/dt : 0;
+  lastRaw = raw;
+  return raw + tareLoss;
 }
 
 // The Lunar only beeps when it performs a tare, so watch for its acknowledgement.
@@ -246,6 +338,9 @@ void setBrewingState(bool brewing){
     tareSuspect = false;
     tareConfirmSamples = 0;
     shotLearnable = false;
+    tareLoss = 0;
+    startZeroSeen = false;
+    watchingTare = false;
     stopTimerResendPending = false; // must not stop the new shot's timer
     if (CAN_TARE_START_TIMER && AUTOTARE) {
       scale.tareStartTimer();
@@ -270,14 +365,21 @@ void setBrewingState(bool brewing){
     }
     // The offset models overshoot after a weight stop; other endings say nothing about it.
     shotLearnable = (shot.end == ENDTYPE::WEIGHT);
+    hasFinalWeight = false;
+    shot.stopWeight = stopWeight(); // the goal may be changed before the final weight is known
+    shot.endWeight = currentWeight;
     tareSuspect = false;
     shot.end_s = seconds_f() - shot.start_timestamp_s;
     if(!TIMER_ONLY
     && MOMENTARY
     && (ENDTYPE::WEIGHT == shot.end || ENDTYPE::TIME == shot.end)){
-      digitalWrite(OUT,HIGH);Serial.println("wrote high");
-      delay(300);
-      digitalWrite(OUT,LOW);Serial.println("wrote low");
+      if(machineBrewing()){
+        digitalWrite(OUT,HIGH);Serial.println("wrote high");
+        delay(300);
+        digitalWrite(OUT,LOW);Serial.println("wrote low");
+      }else{
+        Serial.println("the machine has already stopped by itself");
+      }
       buttonPressed = false;
     }else if(!TIMER_ONLY && !MOMENTARY){
       buttonLatched = false;
@@ -346,7 +448,7 @@ void calculateEndTime(Shot* s){
     //Calculate time at which goal weight will be reached (x = (y-b)/m)
     // if M is negative (which can happen during a blooming shot when the flow stops) assume max duration (issue #29)
     // With no flow, avoid dividing by zero: the goal is either already reached or not reachable.
-    float threshold = goalWeight - weightOffset;
+    float threshold = stopWeight();
     if(m < 0){
       s->expected_end_s = MAX_SHOT_DURATION_S;
     }else if(m == 0){
@@ -366,7 +468,7 @@ bool goalReached(){
   if(shot.datapoints < 2){
     return false;
   }
-  float threshold = goalWeight - weightOffset;
+  float threshold = stopWeight();
   float last = shot.weight[shot.datapoints-1];
   float previous = shot.weight[shot.datapoints-2];
   return last >= threshold && last - previous <= MAX_WEIGHT_STEP_G;
@@ -429,17 +531,7 @@ void updatePaddle(){
 }
 
 void scaleConnected_task(){
-  // Check for setpoint updates
-  BLE.poll();
-  if (weightCharacteristic.written()) {
-    Serial.print("goal weight updated from ");
-    Serial.print(goalWeight);
-    Serial.print(" to ");
-    goalWeight = weightCharacteristic.value();
-    Serial.println(goalWeight);
-    EEPROM.write(WEIGHT_ADDR, goalWeight); //1 byte, 0-255
-    EEPROM.commit();
-  }
+  updateGoal();
 
   // Send a heartbeat message to the scale periodically to maintain connection
   if(scale.heartbeatRequired()){
@@ -449,7 +541,7 @@ void scaleConnected_task(){
   // always call newWeightAvailable to actually receive the datapoint from the scale,
   // otherwise getWeight() will return stale data
   if(scale.newWeightAvailable()){
-    currentWeight = scale.getWeight();
+    currentWeight = readWeight();
     lastWeight_ms = millis();
     hasWeight = true;
 
@@ -480,6 +572,12 @@ void scaleConnected_task(){
       }
     }
     else if(shot.brewing && !TIMER_ONLY){
+      if(shot.datapoints >= MAX_DATAPOINTS){
+        // Only the newest ones are used. Keep these when a long shot fills the arrays.
+        memmove(shot.time_s, shot.time_s + MAX_DATAPOINTS - N, N*sizeof(float));
+        memmove(shot.weight, shot.weight + MAX_DATAPOINTS - N, N*sizeof(float));
+        shot.datapoints = N;
+      }
       shot.time_s[shot.datapoints] = seconds_f()-shot.start_timestamp_s;
       shot.weight[shot.datapoints] = currentWeight;
       shot.shotTimer = shot.time_s[shot.datapoints];
@@ -515,6 +613,7 @@ void scaleConnected_task(){
       if(scale.confirmsTare()){
         Serial.println("tare not acknowledged, resending");
         scale.tare();
+        tareWatch_ms = millis();
         tareRetry_ms = millis(); // a suspect tare gets its full confirmation time again
         shot.datapoints = 0;
         shot.expected_end_s = MAX_SHOT_DURATION_S;
@@ -576,13 +675,16 @@ void scaleConnected_task(){
     // Get the scale to beep to inform user.
     if(AUTOTARE){
       // A reading already at the stop threshold means the shot-start tare did not take.
-      bool suspect = scale.beepTares() && currentWeight >= (goalWeight - weightOffset);
+      bool suspect = scale.beepTares() && currentWeight >= stopWeight();
       scale.beep();
       if(scale.beepTares()){
         expectTare(TAKEOVER_TARE_RETRIES);
         // The beep is an Acaia tare: earlier points and predictions use the old reference.
         shot.datapoints = 0;
         shot.expected_end_s = MAX_SHOT_DURATION_S;
+        watchingTare = startZeroSeen && !suspect;
+        tareWatch_ms = millis();
+        takeoverWeight = currentWeight;
       }
       if(suspect){
         tareSuspect = true;
@@ -604,11 +706,15 @@ void scaleConnected_task(){
   ){
     Serial.println("Button Released");
     buttonPressed = false;
-    shot.brewing = !shot.brewing;
-    if(!shot.brewing){
-      shot.end = ENDTYPE::BUTTON;
+    // Only a push button without a reed switch starts a shot here. A paddle or a reed switch that opens
+    // can only end one, and after a lost connection there is none to end.
+    if(shot.brewing || (MOMENTARY && !REEDSWITCH)){
+      shot.brewing = !shot.brewing;
+      if(!shot.brewing){
+        shot.end = ENDTYPE::BUTTON;
+      }
+      setBrewingState(shot.brewing);
     }
-    setBrewingState(shot.brewing);
   }
     
   //Max duration reached
@@ -652,41 +758,51 @@ void scaleConnected_task(){
 
   // SHOT ANALYSIS  --------------------------------
 
-  // Too late to be this shot's final weight: the cup was lifted or something else is on the scale
-  if(shotLearnable && !shot.brewing
-  && seconds_f() > shot.start_timestamp_s + shot.end_s + DRIP_DELAY_S + FINAL_WEIGHT_WINDOW_S){
-    shotLearnable = false;
-  }
-
-  //Detect error of shot
-  if(!TIMER_ONLY
-  && !shot.brewing
-  && shotLearnable
-  && shot.start_timestamp_s
-  && shot.end_s
-  && currentWeight >= (goalWeight - weightOffset)
+  // The final weight is the one that has stopped rising. If the cup is lifted after DRIP_DELAY_S, the last weight before that counts.
+  if(!TIMER_ONLY && !shot.brewing && shotLearnable && hasWeight
   && seconds_f() > shot.start_timestamp_s + shot.end_s + DRIP_DELAY_S){
-    shot.start_timestamp_s = 0;
-    shot.end_s = 0;
-
-    Serial.print("I detected a final weight of ");
-    Serial.print(currentWeight);
-    Serial.print("g. The goal was ");
-    Serial.print(goalWeight);
-    Serial.print("g with a negative offset of ");
-    Serial.print(weightOffset);
-
-    if( abs(currentWeight - goalWeight + weightOffset) > MAX_OFFSET ){
-      Serial.print("g. Error assumed. Offset unchanged. ");
+    // Neither lifted nor pressed: about as heavy as at the end of the shot, or heavier by what can drip
+    bool plausible = currentWeight >= shot.endWeight - MAX_SETTLE_DROP_G
+                  && currentWeight >= shot.stopWeight - MAX_UNDERSHOOT_G
+                  && currentWeight <= shot.stopWeight + MAX_OFFSET;
+    bool late = seconds_f() > shot.start_timestamp_s + shot.end_s + DRIP_DELAY_S + FINAL_WEIGHT_WINDOW_S;
+    if(plausible && !late && (!hasFinalWeight || fabs(currentWeight - finalWeight) >= SETTLED_BAND_G)
+    && (!hasFinalWeight || currentWeight - finalWeight <= MAX_WEIGHT_STEP_G)){
+      finalWeight = currentWeight;
+      finalSince_ms = millis();
+      if(!hasFinalWeight){
+        hasFinalWeight = true;
+        learnOffset(); // at once, in case the machine is switched off; corrected below if the coffee goes on dripping
+        learnedWeight = finalWeight;
+      }
     }
-    else{
-      Serial.print("g. Next time I'll create an offset of ");
-      weightOffset = constrain(weightOffset + currentWeight - goalWeight, 0, MAX_OFFSET); // stored as an unsigned byte
-      Serial.print(weightOffset);
-
-      EEPROM.write(OFFSET_ADDR, lround(weightOffset*10)); //1 byte, 0-255
-      EEPROM.commit();
+    bool settled = hasFinalWeight && millis() - finalSince_ms >= SETTLED_MS;
+    if(settled || late || (hasFinalWeight && !plausible)){
+      shotLearnable = false;
+      if(settled && plausible && fabs(currentWeight - finalWeight) < SETTLED_BAND_G){
+        finalWeight = currentWeight;
+      }
+      if(!hasFinalWeight){
+        Serial.println("No final weight. Offset unchanged.");
+      }else if(fabs(finalWeight - learnedWeight) >= 0.05){
+        learnOffset();
+      }
     }
-    Serial.println();
   }
+}
+
+// What dripped after the shot was stopped is what the next one is stopped earlier by.
+void learnOffset(){
+  Serial.print("I detected a final weight of ");
+  Serial.print(finalWeight);
+  Serial.print("g. The goal was ");
+  Serial.print(goalWeight);
+  Serial.print("g with a negative offset of ");
+  Serial.print(weightOffset);
+  Serial.print("g. Next time I'll create an offset of ");
+  weightOffset = constrain(finalWeight - shot.stopWeight, 0, MAX_OFFSET); // stored as an unsigned byte
+  Serial.println(weightOffset);
+
+  EEPROM.write(OFFSET_ADDR, lround(weightOffset*10)); //1 byte, 0-255
+  EEPROM.commit();
 }
